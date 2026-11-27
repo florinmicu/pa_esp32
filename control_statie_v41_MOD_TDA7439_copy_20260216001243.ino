@@ -1357,8 +1357,19 @@ public:
   }
 
   void drawInitialScreen() {
+    drawSourceBar();
+    drawSetupButton();
+    updateMainContent();
+    updateVolumeDisplay();
+    updateRpiPlayIndicator(true);
+    updatePcPlayIndicator(true);
+  }
+
+  // Top source bar — the ONLY definition of its layout (main screen + util mode).
+  // Must match touch hit-test in checkTouch(): 5 buttons × 64px, order PCA, PCD, RPI, BT, TUN.
+  // The red "selected" underline is drawn separately by updateSelectedSourceDisplay().
+  void drawSourceBar() {
     tft.setTextWrap(false);
-    // Top source bar: 5 buttons across 320px => 64px each
     const int w = 64;
     tft.fillRect(0 * w, 0, w, 60, CUSTOM_DARKGREEN); // PCA
     tft.fillRect(1 * w, 0, w, 60, ST77XX_RED);      // PCD
@@ -1374,11 +1385,6 @@ public:
     tft.setCursor(138, 20); tft.print("RPI");
     tft.setCursor(214, 20); tft.print("BT");
     tft.setCursor(270, 20); tft.print("TUN");
-    drawSetupButton();
-    updateMainContent();
-    updateVolumeDisplay();
-    updateRpiPlayIndicator(true);
-    updatePcPlayIndicator(true);
   }
 
   void drawSetupButton() {
@@ -6878,29 +6884,13 @@ void handleSystemInfo() {
 }
 
 // Draw a red underline under the selected source button in util mode
+// Util mode: redraw the top source bar + selection underline after a source change
+// coming from Web UI / IR. Uses the same 5-button layout as the main screen and touch
+// (the old 4×80px "PC/RPI/BT/TUN" bar here did not match the touch hit zones).
 void drawUtilSourceUnderline(int sursa) {
-  // Always use the same color for each source button (like drawInitialScreen)
-  fmRadio.tft.fillRect(0, 0, 80, 60, CUSTOM_DARKGREEN);  // PC
-  fmRadio.tft.fillRect(80, 0, 80, 60, CUSTOM_GREY);      // RPI
-  fmRadio.tft.fillRect(160, 0, 80, 60, ST77XX_BLUE);     // BT
-  fmRadio.tft.fillRect(240, 0, 80, 60, ST77XX_ORANGE);   // TUN
-
-  // Redraw the source names
-  fmRadio.tft.setTextColor(ST77XX_WHITE);
-  fmRadio.tft.setTextSize(2);
-  fmRadio.tft.setCursor(24, 20);
-  fmRadio.tft.print("PC");
-  fmRadio.tft.setCursor(104, 20);
-  fmRadio.tft.print("RPI");
-  fmRadio.tft.setCursor(186, 20);
-  fmRadio.tft.print("BT");
-  fmRadio.tft.setCursor(262, 20);
-  fmRadio.tft.print("TUN");
-
-  // Draw the red selection band at the same position as touch selection
-  fmRadio.tft.fillRect(0, 50, 320, 15, ST77XX_BLACK);
-  int x = (4 - sursa) * 80;  // Mirror for web/display order: PC (4) left, TUN (1) right
-  fmRadio.tft.fillRect(x, 50, 80, 15, ST77XX_RED);
+  (void)sursa;  // fmRadio.sursa is the source of truth
+  fmRadio.drawSourceBar();
+  fmRadio.updateSelectedSourceDisplay();
 }
 
 // --- Radio Preset Endpoints ---
