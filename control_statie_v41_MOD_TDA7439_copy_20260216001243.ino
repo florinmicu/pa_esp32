@@ -14,7 +14,9 @@
 #include <SI47xx.h>
 #include <RDSParser.h>
 #include <Preferences.h>
-#include <TFT_eSPI.h>
+// NOTE: display is driven by Adafruit_ST7789 (pins TFT_CS/TFT_DC/TFT_RST below).
+// TFT_eSPI is intentionally NOT included: it was unused and its User_Setup.h injected
+// conflicting pin macros (TFT_DC=2, TOUCH_CS=33, HSPI 12/13/14).
 #include <XPT2046_Touchscreen.h>
 #include <RTClib.h>
 #include <TDA7439.h>
@@ -1268,33 +1270,37 @@ public:
     tft.setTextSize(2);
     tft.setCursor(267, 212);
     tft.print("Back");
-    // If RTC update was successful, show message
+    // Center zone between RTC (x 0..59) and Back (x SETUP_BUTTON_X_MIN..319).
+    // Text is centered with getTextBounds so a long IP (e.g. 192.168.100.100) never runs into Back.
     if (rtcUpdateSuccess && millis() - rtcUpdateMsgMillis < 2000) {
-      tft.fillRect(70, 200, 180, 40, ST77XX_BLACK);
-      tft.setTextColor(ST77XX_GREEN);
-      tft.setTextSize(2);
-      tft.setCursor(90, 215);
-      tft.print("RTC Updated!");
-      // Cover 2-3 white pixels that appear to the right of the text (font spill)
-      int cx = tft.getCursorX();
-      if (cx < 257) tft.fillRect(cx, 215, 4, 14, ST77XX_BLACK);
-      // Do NOT show IP address while RTC message is visible
-      return;
+      drawUtilCenterText("RTC Updated!", ST77XX_GREEN);
+      return;  // do NOT show IP address while RTC message is visible
     }
-    // Always show IP address in the center bottom area in util mode
     if (WiFi.status() == WL_CONNECTED) {
-      tft.fillRect(70, 200, 180, 40, ST77XX_BLACK);  // clear center so IP is on black
       IPAddress ip = WiFi.localIP();
       char ipStr[20];
-      sprintf(ipStr, "%d.%d.%d.%d", ip[0], ip[1], ip[2], ip[3]);
-      tft.setTextColor(ST77XX_YELLOW);
-      tft.setTextSize(2);
-      tft.setCursor(90, 215);
-      tft.print(ipStr);
-      // Cover 2-3 white pixels that appear to the right of the text (font spill)
-      int cx = tft.getCursorX();
-      if (cx < 257) tft.fillRect(cx, 215, 4, 14, ST77XX_BLACK);
+      snprintf(ipStr, sizeof(ipStr), "%d.%d.%d.%d", ip[0], ip[1], ip[2], ip[3]);
+      drawUtilCenterText(ipStr, ST77XX_YELLOW);
     }
+  }
+
+  // Util bottom row, center zone: clear it and draw `msg` centered (size 2).
+  void drawUtilCenterText(const char *msg, uint16_t color) {
+    const int zoneX = 60;                          // right edge of RTC button
+    const int zoneW = SETUP_BUTTON_X_MIN - zoneX;  // up to the Back button
+    const int zoneY = SETUP_BUTTON_Y_MIN;
+    const int zoneH = SETUP_BUTTON_HEIGHT;
+    tft.fillRect(zoneX, zoneY, zoneW, zoneH, ST77XX_BLACK);
+    tft.setTextSize(2);
+    tft.setTextColor(color);
+    int16_t x1, y1;
+    uint16_t w, h;
+    tft.getTextBounds(msg, 0, 0, &x1, &y1, &w, &h);
+    int x = zoneX + (zoneW - (int)w) / 2;
+    if (x < zoneX) x = zoneX;
+    const int y = zoneY + (zoneH - (int)h) / 2;
+    tft.setCursor(x, y);
+    tft.print(msg);
   }
 
   void initDisplay() {
@@ -2726,13 +2732,20 @@ void showTime() {
 
   now = rtc.now();
 
-  char timeStr[10];
-  sprintf(timeStr, "%02d:%02d:%02d", now.hour(), now.minute(), now.second());
-
+  // Without a DS3231 on the bus, rtc.now() returns garbage (e.g. 165:165:85) that used to
+  // overflow these buffers. Show placeholders instead and keep exactly 8 chars for the time.
+  const bool rtcValid = cachedRtcOk && now.isValid() && now.hour() < 24 && now.minute() < 60 && now.second() < 60;
+  char timeStr[12];
   char dateStr[16];
-  sprintf(dateStr, "%s %02d/%02d",
-          FMRadioController::instance->days[now.dayOfTheWeek()],
-          now.day(), now.month());
+  if (rtcValid) {
+    snprintf(timeStr, sizeof(timeStr), "%02d:%02d:%02d", now.hour(), now.minute(), now.second());
+    snprintf(dateStr, sizeof(dateStr), "%s %02d/%02d",
+             FMRadioController::instance->days[now.dayOfTheWeek() % 7],
+             now.day(), now.month());
+  } else {
+    strcpy(timeStr, "--:--:--");
+    strcpy(dateStr, "-- --/--");
+  }
 
   static char prevTimeStr[9] = "";
   static char prevDateStr[16] = "";
@@ -2820,8 +2833,8 @@ void showtimestandBy() {
   DateTime now = standbyStartTime + TimeSpan(elapsedSec);
 
   static const char* monthsShort[] = {"Ian", "Feb", "Mar", "Apr", "Mai", "Iun", "Iul", "Aug", "Sep", "Oct", "Nov", "Dec"};
-  char timeStr[6];
-  sprintf(timeStr, "%02d%c%02d", now.hour(), (elapsedSec % 2 == 0) ? ':' : ' ', now.minute());
+  char timeStr[8];  // "HH:MM" + NUL; extra room silences -Wformat-overflow, only [0..4] are drawn
+  snprintf(timeStr, sizeof(timeStr), "%02d%c%02d", now.hour() % 24, (elapsedSec % 2 == 0) ? ':' : ' ', now.minute() % 60);
   const char* dayStr = fmRadio.daysFull[now.dayOfTheWeek()];
   char dateStr[12];
   sprintf(dateStr, "%d %s", now.day(), monthsShort[now.month() - 1]);
@@ -3012,9 +3025,10 @@ void showtimestandBy() {
 //------------------------------------
 void checkTouch() {
   static bool rpiTouchLatched = false;
-  static unsigned long lastTouchDbgMs = 0;
+  static bool seekTouchLatched = false;  // one seek per touch (blocking seek must not auto-repeat while held)
   if (!FMRadioController::instance->ts.touched()) {
     rpiTouchLatched = false;
+    seekTouchLatched = false;
     return;
   }
   if (FMRadioController::instance->ts.touched()) {
@@ -3030,6 +3044,7 @@ void checkTouch() {
 #define TOUCH_DEBUG 0
 #endif
 #if TOUCH_DEBUG && DEBUG_SERIAL_LOGS
+    static unsigned long lastTouchDbgMs = 0;
     if (millis() - lastTouchDbgMs > 120) {
       lastTouchDbgMs = millis();
       Serial.print("[TOUCH] raw=(");
@@ -3083,8 +3098,9 @@ void checkTouch() {
           return;
         }
       }
-      // In util (setup) mode, change sursa by touching the lower part.
-      if (mappedY > 180 && FMRadioController::instance->utilMode) {
+      // In util (setup) mode, change sursa from the top source bar only (same 5×64px buttons as main screen).
+      // Bottom of the screen is reserved for RTC / IP / Back and must not overlap the EQ "-" buttons.
+      if (FMRadioController::instance->utilMode && mappedY >= 0 && mappedY <= 60) {
         int newSursa = 0;
         // Treat PCD as a real source here too (5 segments, same order as top bar).
         const int idx = constrain(ux / 64, 0, 4);
@@ -3108,6 +3124,7 @@ void checkTouch() {
           FMRadioController::instance->saveSettings();
           lastUtilActivity = millis();
         }
+        return;  // top bar touch handled; never fall through to EQ +/- hit tests
       }
       // Process non-util touches.
       if (!FMRadioController::instance->utilMode) {
@@ -3166,31 +3183,17 @@ void checkTouch() {
           }
           return;
         }
-        if (mappedX >= SEEK_UP_X_MIN && mappedX <= SEEK_UP_X_MAX && mappedY >= SEEK_UP_Y_MIN && mappedY <= SEEK_UP_Y_MAX) {
-          FMRadioController::instance->seekUp();
-          FMRadioController::instance->updateMainContent();
-          FMRadioController::instance->saveSettings();
-        }
-        if (mappedX >= SEEK_DN_X_MIN && mappedX <= SEEK_DN_X_MAX && mappedY >= SEEK_DN_Y_MIN && mappedY <= SEEK_DN_Y_MAX) {
-          FMRadioController::instance->seekDown();
-          FMRadioController::instance->updateMainContent();
-          FMRadioController::instance->saveSettings();
-        } else if (mappedY > 180) {
-          int newSursa = 0;
-          // Bottom quick source select: 5 segments, same order as top bar.
-          const int idx = constrain(ux / 64, 0, 4);
-          static const int kSourceByIndex[5] = { 4, 5, 3, 2, 1 };
-          newSursa = kSourceByIndex[idx];
-          if (newSursa != 0 && newSursa != FMRadioController::instance->sursa) {
-            FMRadioController::instance->sursa = newSursa;
-            FMRadioController::instance->sursaVeche = FMRadioController::instance->sursa;
-            FMRadioController::instance->lastSourceChangeMs = millis();
-            // Load and apply EQ/gain/input/volume for the new source
-            FMRadioController::instance->loadEqualizer();
-            applyTDA7439SettingsForCurrentSource();
-            FMRadioController::instance->updateSelectedSourceDisplay();
+        // Seek UP / DN (TUN only; seekUp/seekDown return early on other sources).
+        // Latched: one seek per touch — holding the finger must not trigger repeated blocking seeks.
+        // NOTE: source selection is done ONLY from the top source bar (no hidden bottom hit zone).
+        const bool inSeekUp = mappedX >= SEEK_UP_X_MIN && mappedX <= SEEK_UP_X_MAX && mappedY >= SEEK_UP_Y_MIN && mappedY <= SEEK_UP_Y_MAX;
+        const bool inSeekDn = mappedX >= SEEK_DN_X_MIN && mappedX <= SEEK_DN_X_MAX && mappedY >= SEEK_DN_Y_MIN && mappedY <= SEEK_DN_Y_MAX;
+        if (inSeekUp || inSeekDn) {
+          if (!seekTouchLatched) {
+            seekTouchLatched = true;
+            if (inSeekUp) FMRadioController::instance->seekUp();
+            else FMRadioController::instance->seekDown();
             FMRadioController::instance->updateMainContent();
-            FMRadioController::instance->updateVolumeDisplay();
             FMRadioController::instance->saveSettings();
           }
         }
