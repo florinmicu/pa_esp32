@@ -2549,7 +2549,10 @@ void updateRpiTransportPlayIcon(bool forceRedraw) {
   // Transport play/pause only on RPI + PCD — never on PCA (analog-only screen).
   bool activeScreen = !standbyState && !fmRadio.utilMode && (fmRadio.sursa == 3 || fmRadio.sursa == 5);
   if (!activeScreen) {
-    if (lastValid) {
+    // Only wipe the transport row while the MAIN screen is shown (source switched away from RPI/PCD).
+    // In standby that area holds the day/date line, in Util the EQ "-" buttons — this is called
+    // from loop() every iteration, so wiping there erased "Sambata"/date and the util buttons.
+    if (lastValid && !standbyState && !fmRadio.utilMode) {
       const int x0 = TRANSPORT_BTN0_X;
       const int w = (TRANSPORT_BTN2_X + TRANSPORT_BTN_W) - x0;
       fmRadio.tft.fillRect(x0, TRANSPORT_ROW_Y, w, TRANSPORT_ROW_H, ST77XX_BLACK);
