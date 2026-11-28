@@ -35,6 +35,10 @@
 // Loop watchdog timeout (seconds). See end of setup().
 #define LOOP_WDT_TIMEOUT_S 60
 
+// Network watchdog: reboot after this long without WiFi, and only while in standby
+// (see maintainWiFiConnection). Audio and the display keep working without network.
+#define WIFI_DOWN_REBOOT_MS (10UL * 60UL * 1000UL)
+
 // WebServer serves ONE connection at a time and waits up to HTTP_MAX_DATA_WAIT (5 s) for a
 // client to send its request. Browsers open idle "preconnect" sockets that never send anything,
 // so every such socket froze the whole Web UI for ~5 s (measured: 98 ms -> 4933 ms).
@@ -136,6 +140,7 @@ void drawSourceBadge(const char *name, const char *state, bool online, int maxW,
 void vuBegin();
 void vuTick();
 void vuInvalidate();
+bool vuHandleTouch(int x, int y);
 void setPcAnalogUi(bool enabled, bool persistPrefs = true);
 void handlePc();
 extern bool standbyState;
@@ -866,7 +871,12 @@ static void pcBridgeTask(void *param) {
 #define VU_PEAK_HOLD_MS    500                           // peak line holds, then falls
 #define VU_PEAK_ACCEL      160.0f                        // peak line gravity, segments/s^2
 #define VU_PEAK_COLOR      ST77XX_WHITE
-#define VU_PEAK_LINE_H     2                             // peak marker = thin line at the top of its segment
+#define VU_PEAK_LINE_H     2                             // peak marker thickness
+// Spectrum analyser (same column, tap it to switch): one bar per band, laid out left to right
+// (bass -> treble), rising from the bottom like the VU bars.
+#define VU_MAX_BANDS       16                            // upper limit for what the PC may send
+#define VU_COL_GAP         6                             // gap between the two VU bars
+#define VU_BAND_GAP        1                             // gap between spectrum bands (they are narrow)
 
 #define CUSTOM_GREY 0x7BEF
 #define CUSTOM_LIGHTGREY 0xC618
@@ -3332,6 +3342,9 @@ void checkTouch() {
         }
         return;  // top bar touch handled; never fall through to EQ +/- hit tests
       }
+      // Meter column (PCD): tap toggles VU <-> spectrum before any other hit test.
+      if (vuHandleTouch(mappedX, mappedY)) return;
+
       // Process non-util touches.
       if (!FMRadioController::instance->utilMode) {
         // Top source bar: 5 buttons (PCA, PCD, RPI, BT, TUN) across 320px => 64px each.
@@ -3560,9 +3573,11 @@ void maintainWiFiConnection() {
 #endif
   static wl_status_t prevWifi = WL_IDLE_STATUS;
   static unsigned long lastReconnectMs = 0;
+  static unsigned long wifiDownSinceMs = 0;  // 0 = link is up (network watchdog, see below)
   const wl_status_t st = WiFi.status();
 
   if (st == WL_CONNECTED) {
+    wifiDownSinceMs = 0;
     if (prevWifi != WL_CONNECTED && prevWifi != WL_IDLE_STATUS && prevWifi != WL_NO_SHIELD) {
 #if defined(ARDUINO_ARCH_ESP32)
       MDNS.end();
@@ -3587,6 +3602,19 @@ void maintainWiFiConnection() {
   prevWifi = st;
 
   const unsigned long now = millis();
+
+  // Network watchdog: reconnecting can stay stuck forever (e.g. after the router rebooted while
+  // the ESP kept a half-dead association). The loop watchdog never fires here — loop() is fine,
+  // only the link is gone — so reboot after WIFI_DOWN_REBOOT_MS, and only from standby, where a
+  // reset interrupts nothing the user is listening to.
+  if (wifiDownSinceMs == 0) wifiDownSinceMs = now | 1;  // never 0 while down
+  if (standbyState && (now - wifiDownSinceMs) >= WIFI_DOWN_REBOOT_MS) {
+    Serial.printf("[WiFi] fara retea de %lu s in standby -> restart\n", (now - wifiDownSinceMs) / 1000UL);
+    Serial.flush();
+    delay(50);
+    ESP.restart();
+  }
+
   if (now - lastReconnectMs < 20000UL) return;
   lastReconnectMs = now;
 
@@ -3955,28 +3983,29 @@ void updatePcArtistTicker(bool forceRedraw) {
 // VU_FRAME_MS, so the meter never blocks the UI or floods SPI.
 static WiFiUDP vuUdp;
 static bool vuUdpStarted = false;
-static uint8_t vuTarget[2] = { 0, 0 };          // last received average level per channel (0..255) -> bar
-static uint8_t vuPeakIn[2] = { 0, 0 };          // last received peak per channel (0..255) -> peak marker
-static unsigned long vuLastPacketMs = 0;
-static int vuLit[2] = { 0, 0 };                 // segments currently lit (after attack/fall)
-static int vuPeak[2] = { 0, 0 };                // peak-line segment (1-based, 0 = none)
-static float vuLevelF[2] = { 0, 0 };            // bar height in segments (float, for smooth gravity)
-static float vuFallV[2] = { 0, 0 };             // bar fall speed, segments/s
-static float vuPeakF[2] = { 0, 0 };             // peak line height in segments (float)
-static float vuPeakV[2] = { 0, 0 };             // peak fall speed
-static unsigned long vuPeakSinceMs[2] = { 0, 0 };
+static uint8_t vuLevelIn[2] = { 0, 0 };           // VU: level per channel (0..255)
+static uint8_t vuPeakIn[2] = { 0, 0 };            // VU: peak per channel
+static uint8_t vuSpecIn[VU_MAX_BANDS] = { 0 };    // spectrum: level per band
+static int vuSpecBands = 0;                       // bands the PC sends (0 = none yet)
+static unsigned long vuLastPacketMs = 0, vuLastSpecMs = 0;
+static int vuCells = 2;                           // bars currently drawn (2 = VU, N = spectrum bands)
+static int vuLit[VU_MAX_BANDS] = { 0 };           // segments lit per cell
+static int vuPeak[VU_MAX_BANDS] = { 0 };
+static float vuLevelF[VU_MAX_BANDS] = { 0 };      // bar length in segments (float, smooth gravity)
+static float vuFallV[VU_MAX_BANDS] = { 0 };
+static float vuPeakF[VU_MAX_BANDS] = { 0 };
+static float vuPeakV[VU_MAX_BANDS] = { 0 };
+static unsigned long vuPeakSinceMs[VU_MAX_BANDS] = { 0 };
 static unsigned long vuLastPhysMs = 0;
-static int vuDrawnLit[2] = { -1, -1 };          // what is on screen (-1 = frame must be redrawn)
-static int vuDrawnPeak[2] = { -1, -1 };
+static int vuDrawnLit[VU_MAX_BANDS];              // what is on screen (-1 = repaint needed)
+static int vuDrawnPeak[VU_MAX_BANDS];
 static bool vuWasActive = false;
 static unsigned long vuLastFrameMs = 0;
-static uint32_t vuPacketCount = 0;              // diagnostics (Serial / future WebUI)
+static uint32_t vuPacketCount = 0;
+bool vuSpectrumMode = false;                      // chosen by tapping the meter; VU is the default
 
-// The UDP socket is open ONLY while the PCD screen is shown (see vuTick). The PC keeps sending
-// ~40 packets/s while music plays, also when the station is in standby or on another source;
-// with the socket open those packets queued up in lwIP buffers shared with TCP, and the Web UI
-// stalled for seconds after power-on. With the port closed, lwIP drops them immediately.
 void vuBegin() {
+  vuInvalidate();
   Serial.printf("[VU] enabled (UDP %u, opened only on the PCD screen)\n", VU_UDP_PORT);
 }
 
@@ -3990,35 +4019,33 @@ static void vuSetSocketOpen(bool open) {
   }
 }
 
-// Force a full repaint of the VU frame (called after the PCD screen was cleared).
+// Force a full repaint (after the PCD screen was cleared or the mode changed).
 void vuInvalidate() {
-  vuDrawnLit[0] = vuDrawnLit[1] = -1;
-  vuDrawnPeak[0] = vuDrawnPeak[1] = -1;
+  for (int i = 0; i < VU_MAX_BANDS; i++) { vuDrawnLit[i] = -1; vuDrawnPeak[i] = -1; }
 }
 
-static inline int vuBarX(int ch) {
-  // Two bars, centered in the column with a gap between them.
-  const int areaW = VU_X1 - VU_X0 + 1;
-  const int barW = (areaW - 12) / 2;            // 12 px total for outer margins + center gap
-  return VU_X0 + 3 + ch * (barW + 6);
-}
+#define VU_AREA_W (VU_X1 - VU_X0 + 1)
+#define VU_AREA_H (VU_Y1 - VU_Y0 + 1)
 
-static inline int vuBarW() {
-  return (VU_X1 - VU_X0 + 1 - 12) / 2;
-}
+static inline int vuSegCount() { return VU_SEGMENTS; }
+
+// Bars always rise from the bottom; cells are laid out left to right
+// (VU: left/right channel. Spectrum: bass on the left, treble on the right).
+static inline int vuCellGap() { return vuCells <= 2 ? VU_COL_GAP : VU_BAND_GAP; }
+static inline int vuCellW() { return (VU_AREA_W - (vuCells - 1) * vuCellGap()) / vuCells; }
 
 static inline uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
   return (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
 }
 
-// Segment i (1 = bottom .. VU_SEGMENTS = top): gradient green -> yellow (65%) -> orange -> red (top).
+// Segment i (1 = start .. segCount = end): gradient green -> yellow (65%) -> orange -> red.
 static uint16_t vuSegColor(int i, bool lit) {
-  const float t = (float)(i - 1) / (float)(VU_SEGMENTS - 1);  // 0 bottom .. 1 top
+  const float t = (float)(i - 1) / (float)(vuSegCount() - 1);
   uint8_t r, g;
-  if (t < 0.65f) {            // green -> yellow
+  if (t < 0.65f) {
     r = (uint8_t)(255.0f * (t / 0.65f));
     g = 255;
-  } else {                    // yellow -> red
+  } else {
     r = 255;
     g = (uint8_t)(255.0f * (1.0f - (t - 0.65f) / 0.35f));
   }
@@ -4029,10 +4056,11 @@ static uint16_t vuSegColor(int i, bool lit) {
   return rgb565(r, g, 0);
 }
 
-// state: 0 = off, 1 = lit (part of the bar), 2 = peak line (off segment with a white line on top)
-static void vuDrawSeg(int ch, int i, int state) {
-  const int x = vuBarX(ch), w = vuBarW();
-  const int y = VU_Y1 - i * VU_SEG_PITCH + 1;   // 5 px segment + 1 px gap
+// Draw segment `i` of cell `c`. state: 0 = off, 1 = lit, 2 = peak marker (white line).
+static void vuDrawSeg(int c, int i, int state) {
+  const int w = vuCellW();
+  const int x = VU_X0 + c * (w + vuCellGap());
+  const int y = VU_Y1 - i * VU_SEG_PITCH + 1;
   const int h = VU_SEG_PITCH - 1;
   if (state == 2) {
     fmRadio.tft.fillRect(x, y, w, VU_PEAK_LINE_H, VU_PEAK_COLOR);
@@ -4046,6 +4074,33 @@ static bool vuScreenActive() {
   return !standbyState && !fmRadio.utilMode && fmRadio.sursa == 5;
 }
 
+static void vuClearArea() {
+  fmRadio.tft.fillRect(VU_X0, VU_Y0, VU_AREA_W, VU_AREA_H, ST77XX_BLACK);
+}
+
+static void vuResetMotion() {
+  for (int i = 0; i < VU_MAX_BANDS; i++) {
+    vuLevelF[i] = vuPeakF[i] = vuFallV[i] = vuPeakV[i] = 0.0f;
+    vuLit[i] = vuPeak[i] = 0;
+  }
+}
+
+// A tap inside the meter column switches VU <-> spectrum (PCD screen only).
+bool vuHandleTouch(int x, int y) {
+  if (!vuScreenActive()) return false;
+  if (x < VU_X0 || x > VU_X1 || y < VU_Y0 || y > VU_Y1) return false;
+  static unsigned long lastToggleMs = 0;
+  const unsigned long now = millis();
+  if (now - lastToggleMs < 600) return true;  // debounce; the touch is still "ours"
+  lastToggleMs = now;
+  vuSpectrumMode = !vuSpectrumMode;
+  Serial.printf("[VU] mod: %s\n", vuSpectrumMode ? "spectru" : "VU");
+  vuClearArea();
+  vuResetMotion();
+  vuInvalidate();
+  return true;
+}
+
 void vuTick() {
   {
     static unsigned long lastCallMs = 0;
@@ -4053,19 +4108,31 @@ void vuTick() {
     if (lastCallMs != 0 && t - lastCallMs > vuDiagMaxGapMs) vuDiagMaxGapMs = t - lastCallMs;
     lastCallMs = t;
   }
+
   const bool active = vuScreenActive();
   vuSetSocketOpen(active);
 
   // 1) Drain all pending packets; keep only the newest levels.
   if (vuUdpStarted) {
-    int len;
-    while ((len = vuUdp.parsePacket()) > 0) {
-      uint8_t buf[8];
+    while (vuUdp.parsePacket() > 0) {
+      uint8_t buf[8 + VU_MAX_BANDS];
       const int n = vuUdp.read(buf, sizeof(buf));
-      if (n >= 5 && buf[0] == 'V' && buf[1] == 'U' && (buf[2] == '1' || buf[2] == '2')) {
-        // VU1: L R (one level, used for bar and peak). VU2: avgL avgR peakL peakR.
-        vuTarget[0] = buf[3];
-        vuTarget[1] = buf[4];
+      if (n >= 5 && buf[0] == 'V' && buf[1] == 'S' && buf[2] == '1') {
+        // Spectrum: "VS1" + nbands + one level per band.
+        int nb = buf[3];
+        if (nb > VU_MAX_BANDS) nb = VU_MAX_BANDS;
+        if (nb > n - 4) nb = n - 4;
+        if (nb > 0) {
+          for (int i = 0; i < nb; i++) vuSpecIn[i] = buf[4 + i];
+          vuSpecBands = nb;
+          vuLastSpecMs = millis();
+          vuPacketCount++;
+          vuDiagPackets++;
+        }
+      } else if (n >= 5 && buf[0] == 'V' && buf[1] == 'U' && (buf[2] == '1' || buf[2] == '2')) {
+        // VU1: L R (one level for bar and peak). VU2: avgL avgR peakL peakR.
+        vuLevelIn[0] = buf[3];
+        vuLevelIn[1] = buf[4];
         const bool v2 = (buf[2] == '2' && n >= 7);
         vuPeakIn[0] = v2 ? buf[5] : buf[3];
         vuPeakIn[1] = v2 ? buf[6] : buf[4];
@@ -4089,59 +4156,69 @@ void vuTick() {
   if (now - vuLastFrameMs < VU_FRAME_MS && vuDrawnLit[0] >= 0) return;
   vuLastFrameMs = now;
 
-  const bool stale = (now - vuLastPacketMs) > VU_TIMEOUT_MS;
+  // Spectrum needs packets from the PC; fall back to the VU bars when none arrive.
+  const bool specOk = vuSpectrumMode && vuSpecBands > 0 && (now - vuLastSpecMs) <= VU_TIMEOUT_MS;
+  const int cells = specOk ? vuSpecBands : 2;
+  if (cells != vuCells) {   // VU (2 bars) <-> spectrum (one bar per band)
+    vuCells = cells;
+    vuClearArea();
+    vuResetMotion();
+    vuInvalidate();
+  }
+  const int segs = vuSegCount();
+  const bool stale = specOk ? false : ((now - vuLastPacketMs) > VU_TIMEOUT_MS);
+
   float dt = (vuLastPhysMs == 0) ? 0.0f : (now - vuLastPhysMs) / 1000.0f;
   if (dt > 0.1f) dt = 0.1f;  // after a long UI block, don't teleport
   vuLastPhysMs = now;
 
-  for (int ch = 0; ch < 2; ch++) {
-    // 2) Bar: instant attack, falls with "gravity" (slow start, accelerating) — looks like real LED meters.
-    const float target = stale ? 0.0f : vuTarget[ch] * (float)VU_SEGMENTS / 255.0f;
-    if (target >= vuLevelF[ch]) {
-      vuLevelF[ch] = target;
-      vuFallV[ch] = VU_FALL_V0;
+  for (int c = 0; c < vuCells; c++) {
+    // 2) Bar: instant attack, falls with "gravity" (slow start, accelerating).
+    const uint8_t in = specOk ? vuSpecIn[c] : vuLevelIn[c];
+    const float target = stale ? 0.0f : in * (float)segs / 255.0f;
+    if (target >= vuLevelF[c]) {
+      vuLevelF[c] = target;
+      vuFallV[c] = VU_FALL_V0;
     } else {
-      vuFallV[ch] += VU_FALL_ACCEL * dt;
-      vuLevelF[ch] -= vuFallV[ch] * dt;
-      if (vuLevelF[ch] < target) vuLevelF[ch] = target;
+      vuFallV[c] += VU_FALL_ACCEL * dt;
+      vuLevelF[c] -= vuFallV[c] * dt;
+      if (vuLevelF[c] < target) vuLevelF[c] = target;
     }
-    vuLit[ch] = (int)(vuLevelF[ch] + 0.5f);
+    vuLit[c] = (int)(vuLevelF[c] + 0.5f);
 
-    // 3) Peak line: jumps up, holds VU_PEAK_HOLD_MS, then falls with its own gravity; never below the bar.
-    const float peakTarget = max(vuLevelF[ch], stale ? 0.0f : vuPeakIn[ch] * (float)VU_SEGMENTS / 255.0f);
-    if (peakTarget >= vuPeakF[ch]) {
-      vuPeakF[ch] = peakTarget;
-      vuPeakV[ch] = 0.0f;
-      vuPeakSinceMs[ch] = now;
-    } else if (now - vuPeakSinceMs[ch] >= VU_PEAK_HOLD_MS) {
-      vuPeakV[ch] += VU_PEAK_ACCEL * dt;
-      vuPeakF[ch] -= vuPeakV[ch] * dt;
-      if (vuPeakF[ch] < vuLevelF[ch]) vuPeakF[ch] = vuLevelF[ch];
+    // 3) Peak marker: jumps ahead, holds, then falls back; never behind the bar.
+    const float peakIn = specOk ? vuLevelF[c] : (stale ? 0.0f : vuPeakIn[c] * (float)segs / 255.0f);
+    const float peakTarget = max(vuLevelF[c], peakIn);
+    if (peakTarget >= vuPeakF[c]) {
+      vuPeakF[c] = peakTarget;
+      vuPeakV[c] = 0.0f;
+      vuPeakSinceMs[c] = now;
+    } else if (now - vuPeakSinceMs[c] >= VU_PEAK_HOLD_MS) {
+      vuPeakV[c] += VU_PEAK_ACCEL * dt;
+      vuPeakF[c] -= vuPeakV[c] * dt;
+      if (vuPeakF[c] < vuLevelF[c]) vuPeakF[c] = vuLevelF[c];
     }
-    vuPeak[ch] = (int)(vuPeakF[ch] + 0.5f);
-    if (vuPeak[ch] > VU_SEGMENTS) vuPeak[ch] = VU_SEGMENTS;
+    vuPeak[c] = (int)(vuPeakF[c] + 0.5f);
+    if (vuPeak[c] > segs) vuPeak[c] = segs;
 
-    // 4) Repaint only what changed. The peak line shows only when it is above the bar.
-    auto segState = [&](int i) { return i <= vuLit[ch] ? 1 : ((i == vuPeak[ch] && vuPeak[ch] > vuLit[ch]) ? 2 : 0); };
-    if (vuDrawnLit[ch] < 0) {
-      for (int i = 1; i <= VU_SEGMENTS; i++) vuDrawSeg(ch, i, segState(i));
+    // 4) Repaint only what changed.
+    auto segState = [&](int i) { return i <= vuLit[c] ? 1 : ((i == vuPeak[c] && vuPeak[c] > vuLit[c]) ? 2 : 0); };
+    if (vuDrawnLit[c] < 0) {
+      for (int i = 1; i <= segs; i++) vuDrawSeg(c, i, segState(i));
     } else {
-      // Bar range that changed...
-      const int lo = min(vuDrawnLit[ch], vuLit[ch]) + 1;
-      const int hi = max(vuDrawnLit[ch], vuLit[ch]);
-      for (int i = lo; i <= hi; i++) vuDrawSeg(ch, i, segState(i));
-      // ...plus the old and new peak segments, if outside that range.
-      const int oldPeak = vuDrawnPeak[ch];
-      if (oldPeak != vuPeak[ch]) {
-        if (oldPeak >= 1 && (oldPeak < lo || oldPeak > hi)) vuDrawSeg(ch, oldPeak, segState(oldPeak));
-        if (vuPeak[ch] >= 1 && (vuPeak[ch] < lo || vuPeak[ch] > hi)) vuDrawSeg(ch, vuPeak[ch], segState(vuPeak[ch]));
+      const int lo = min(vuDrawnLit[c], vuLit[c]) + 1;
+      const int hi = max(vuDrawnLit[c], vuLit[c]);
+      for (int i = lo; i <= hi; i++) vuDrawSeg(c, i, segState(i));
+      const int oldPeak = vuDrawnPeak[c];
+      if (oldPeak != vuPeak[c]) {
+        if (oldPeak >= 1 && (oldPeak < lo || oldPeak > hi)) vuDrawSeg(c, oldPeak, segState(oldPeak));
+        if (vuPeak[c] >= 1 && (vuPeak[c] < lo || vuPeak[c] > hi)) vuDrawSeg(c, vuPeak[c], segState(vuPeak[c]));
       }
     }
-    vuDrawnLit[ch] = vuLit[ch];
-    vuDrawnPeak[ch] = vuPeak[ch];
+    vuDrawnLit[c] = vuLit[c];
+    vuDrawnPeak[c] = vuPeak[c];
   }
 }
-
 void processPcStatLine(const char *line) {
   if (!line) return;
   if (strncmp(line, "STAT|", 5) != 0) return;

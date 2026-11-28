@@ -429,6 +429,8 @@ def main() -> int:
     p.add_argument("--vu-floor-db", type=float, default=-30.0, help="abs mode: VU scale bottom in dB (default: -30)")
     p.add_argument("--vu-top-db", type=float, default=3.0, help="abs mode: VU scale top in dB; >0 = headroom (default: 3)")
     p.add_argument("--no-vu", action="store_true", help="Disable the VU meter sender")
+    p.add_argument("--no-spectrum", action="store_true", help="Disable the spectrum analyser sender")
+    p.add_argument("--spectrum-fps", type=float, default=30.0, help="Spectrum packets per second (default: 30)")
     # If argv contains unknown flags, argparse will exit and will NOT start the server.
     args = p.parse_args()
 
@@ -452,6 +454,11 @@ def main() -> int:
 
         start_vu_sender(str(args.vu_host), int(args.vu_port), float(args.vu_fps), VERBOSE,
                         float(args.vu_floor_db), float(args.vu_top_db), str(args.vu_mode))
+    if not args.no_spectrum:
+        # Same UDP port as the VU: the ESP picks what to draw by packet type (tap the meter to switch).
+        from bridge_core.spectrum_sender import start_spectrum_sender
+
+        start_spectrum_sender(str(args.vu_host), int(args.vu_port), float(args.spectrum_fps), VERBOSE)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
