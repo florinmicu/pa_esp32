@@ -16,13 +16,23 @@ Stadiul proiectului, ce urmează și întrebările deschise. Se actualizează la
 
 **Lanțul foobar:** ESP → `GET http://192.168.7.77:8765/state` → `windows_foobar_bridge.py` → Beefweb (plugin foobar, port 8880).
 - Bridge-ul pornește din task-ul Windows **`foobar_bridge`**: la logare, `pythonw.exe`, din acest folder.
+  Repornire după modificări în `.py` (fără admin): `Stop-ScheduledTask foobar_bridge; Start-ScheduledTask foobar_bridge`.
+- ESP-ul face polling-ul într-un task separat (`ENABLE_PC_BRIDGE_POLLING 1`), nu în `loop()`.
+
+**VU meter (PCD, coloana din dreapta):** bridge-ul citește nivelul ieșirii audio implicite din Windows
+(`bridge_core/win_peak_meter.py`, fără biblioteci noi) și îl trimite prin UDP la ESP, port 4210, 40 pachete/s
+(`bridge_core/vu_sender.py`, format `VU2`). Pur decorativ: scala e auto-adaptivă la fiecare melodie.
+- Reglaj aspect pe PC (efect imediat după repornirea bridge-ului): `AUTO_CENTER`, `AUTO_SPAN_DEV`, `AUTO_KNEE` în `vu_sender.py`.
+- Reglaj pe ESP (necesită recompilare): constantele `VU_*` (poziție, culori, gravitație, vârf).
+- Diagnostic: `http://192.168.7.213/api/v2/state` → `diag.vu.packets`, `diag.vu.maxLoopGapMs`, `diag.pc.okCount/failCount`.
 - Răspunsul are forma `STAT|stare|titlu|artist|extra`; comenzile sunt `/cmd?c=PREV|PLAYPAUSE|NEXT`.
 - ESP-ul **nu face polling în standby**. IP-ul PC-ului e scris în cod (`PC_BRIDGE_HOST`).
 
 ## Git
 - Repo: acest folder, remote `origin` = GitHub `florinmicu/pa_esp32` (**fără push** până nu se decide)
 - `main` = istoricul vechi, neatins
-- `fix/etapa1-touch-display` = branch-ul de lucru
+- `fix/etapa1-touch-display` = Etapa 1 + failsafe (= tag `stable-2026-11-28`)
+- `feature/vu-meter` = VU meter + reparații PCD (titlu, derulare cu pauze, polling robust), pornit din stable
 
 | Commit | Ce conține |
 |---|---|
