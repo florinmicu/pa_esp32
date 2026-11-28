@@ -556,17 +556,21 @@ static int pcFetchStateLine(char *outLine, size_t outCap, uint32_t timeoutMs) {
   if (!PC_BRIDGE_HOST || !PC_BRIDGE_HOST[0]) return -1;
 
   WiFiClient client;
-  client.setTimeout((timeoutMs + 50) / 1000.0f);
+  // ESP32 core 2.0.x: setTimeout() takes WHOLE SECONDS and is also used as the connect timeout.
+  // The old `setTimeout(0.85f)` truncated to 0 => every connect() gave up instantly (-11).
+  client.setTimeout((timeoutMs + 999) / 1000);  // read timeout, rounded up to >= 1 s
 
   const uint32_t t0 = millis();
   // Prefer numeric IP connect (avoids any hostname parsing/DNS edge cases on ESP32).
-  // Also retry connect until timeout to reduce "flapping" during short WiFi/PC stalls.
+  // Retry connect until timeout to reduce "flapping" during short WiFi/PC stalls.
   bool connected = false;
   IPAddress ip;
   const bool isIp = ip.fromString(PC_BRIDGE_HOST);
   while ((millis() - t0) <= timeoutMs) {
-    if (isIp) connected = client.connect(ip, PC_BRIDGE_PORT);
-    else connected = client.connect(PC_BRIDGE_HOST, PC_BRIDGE_PORT);
+    const int32_t left = (int32_t)timeoutMs - (int32_t)(millis() - t0);
+    const int32_t connMs = left > 50 ? left : 50;  // explicit ms timeout per attempt
+    if (isIp) connected = client.connect(ip, PC_BRIDGE_PORT, connMs);
+    else connected = client.connect(PC_BRIDGE_HOST, PC_BRIDGE_PORT, connMs);
     if (connected) break;
     delay(10);
   }
@@ -762,8 +766,8 @@ static void pcBridgeTask(void *param) {
 #define VU_FRAME_MS        20                            // max ~50 redraws/s (incremental, cheap)
 #define VU_FALL_ACCEL      600.0f                        // bar "gravity", segments/s^2 (full drop ~0.25 s)
 #define VU_FALL_V0         25.0f                         // bar initial fall speed, segments/s
-#define VU_PEAK_HOLD_MS    800                           // peak line holds, then falls
-#define VU_PEAK_ACCEL      90.0f                         // peak line gravity, segments/s^2
+#define VU_PEAK_HOLD_MS    500                           // peak line holds, then falls
+#define VU_PEAK_ACCEL      160.0f                        // peak line gravity, segments/s^2
 #define VU_PEAK_COLOR      ST77XX_WHITE
 #define VU_PEAK_LINE_H     2                             // peak marker = thin line at the top of its segment
 

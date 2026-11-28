@@ -145,8 +145,9 @@ def _run(host: str, port: int, fps: float, verbose: bool, floor_db: float, top_d
                         if signal:  # don't let silence drag the reference down
                             auto.update(_db(max(fast)))
                         bars = [0 if fast[c] <= SILENCE_PEAK else _pos_to_byte(auto.pos(_db(fast[c]))) for c in (0, 1)]
-                        peaks = [0 if pk[c] <= SILENCE_PEAK else _pos_to_byte(auto.pos(_db(pk[c]))) for c in (0, 1)]
-                        payload = (bars[0], bars[1], peaks[0], peaks[1])
+                        # Peak line = highest point the BAR reached (classic LED peak-hold). Using the raw
+                        # sample peaks here kept the peak line glued to the top in auto mode.
+                        payload = (bars[0], bars[1], bars[0], bars[1])
                     sock.sendto(b"VU2" + bytes(payload), addr)
                 pk = [0.0, 0.0]
         except Exception as e:  # noqa: BLE001 — keep the bridge alive whatever happens here
