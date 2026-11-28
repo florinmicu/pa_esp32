@@ -582,29 +582,50 @@ static int pcFetchStateLine(char *outLine, size_t outCap, uint32_t timeoutMs) {
   client.print(PC_BRIDGE_HOST);
   client.print("\r\nConnection: close\r\n\r\n");
 
-  // Read status line (best-effort) + headers until blank line.
-  int code = -1;
-  String status = client.readStringUntil('\n');
-  status.trim();
-  if (status.startsWith("HTTP/")) {
-    int sp = status.indexOf(' ');
-    if (sp > 0 && sp + 1 < status.length()) {
-      code = status.substring(sp + 1).toInt();
+  // Read the WHOLE response until the server closes (Connection: close) or the deadline,
+  // then parse it. Line-by-line reads with readStringUntil() raced the arrival of the body
+  // and returned empty lines (~10% "-12" failures).
+  char resp[640];
+  size_t n = 0;
+  const uint32_t deadline = timeoutMs + 700;  // connect + response budget
+  while ((millis() - t0) <= deadline) {
+    int avail = client.available();
+    if (avail > 0) {
+      while (avail-- > 0 && n < sizeof(resp) - 1) {
+        const int c = client.read();
+        if (c < 0) break;
+        resp[n++] = (char)c;
+      }
+      if (n >= sizeof(resp) - 1) break;
+      continue;
     }
+    if (!client.connected()) break;  // server closed and nothing left to read
+    delay(5);
   }
-  // Drain headers.
-  while (client.connected()) {
-    if ((millis() - t0) > timeoutMs) break;
-    String h = client.readStringUntil('\n');
-    if (h.length() <= 1) break; // "\r" or empty
-  }
+  resp[n] = '\0';
+  client.stop();
+  if (n == 0) return -12;
 
-  // Body is a single STAT|... line.
-  String body = client.readStringUntil('\n');
-  body.trim();
-  if (body.length() == 0) return (code > 0) ? code : -12;
-  strncpy(outLine, body.c_str(), outCap - 1);
-  outLine[outCap - 1] = '\0';
+  // Status code from "HTTP/1.x 200 ...".
+  int code = -1;
+  if (strncmp(resp, "HTTP/", 5) == 0) {
+    const char *sp = strchr(resp, ' ');
+    if (sp) code = atoi(sp + 1);
+  }
+  // Body = first non-empty line after the blank line that ends the headers.
+  const char *body = strstr(resp, "\r\n\r\n");
+  body = body ? body + 4 : nullptr;
+  if (!body) {
+    const char *lf = strstr(resp, "\n\n");
+    body = lf ? lf + 2 : nullptr;
+  }
+  if (!body || !*body) return (code > 0) ? code : -12;
+  while (*body == '\r' || *body == '\n' || *body == ' ') body++;
+  size_t len = strcspn(body, "\r\n");
+  if (len == 0) return (code > 0) ? code : -12;
+  if (len >= outCap) len = outCap - 1;
+  memcpy(outLine, body, len);
+  outLine[len] = '\0';
   return (code > 0) ? code : 200;
 }
 
@@ -627,7 +648,8 @@ static void pcBridgeTask(void *param) {
     }
 
     const uint32_t now = millis();
-    const uint32_t timeoutMs = PC_BRIDGE_TIMEOUT_MS; // keep consistent with existing config
+    // Runs in its own task, so a generous timeout costs nothing (loop() is never blocked).
+    const uint32_t timeoutMs = 1500;
     char line[220];
     uint32_t t0 = millis();
     int code = pcFetchStateLine(line, sizeof(line), timeoutMs);
@@ -650,7 +672,7 @@ static void pcBridgeTask(void *param) {
       // Avoid flapping the UI Offline on a single transient connect/read failure.
       // Keep last known ONLINE for a short grace window after the last success.
       const uint32_t nowMs = (uint32_t)millis();
-      const bool inGrace = (lastOkMs != 0) && ((uint32_t)(nowMs - lastOkMs) < 2500U);
+      const bool inGrace = (lastOkMs != 0) && ((uint32_t)(nowMs - lastOkMs) < 6000U);  // ~3 missed polls
       if (!inGrace) pcBridgeOk = false;
       if (failStreak < 20) failStreak++;
       pcFailCount++;
