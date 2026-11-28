@@ -350,6 +350,8 @@ def main() -> int:
     p.add_argument("--vu-host", default="192.168.7.213", help="ESP address for VU packets (default: 192.168.7.213)")
     p.add_argument("--vu-port", type=int, default=4210, help="ESP UDP port for VU packets (default: 4210)")
     p.add_argument("--vu-fps", type=float, default=30.0, help="VU packets per second (default: 30)")
+    p.add_argument("--vu-floor-db", type=float, default=-30.0, help="VU scale bottom in dB (default: -30)")
+    p.add_argument("--vu-top-db", type=float, default=3.0, help="VU scale top in dB; >0 = headroom, 0 dBFS hits first red (default: 3)")
     p.add_argument("--no-vu", action="store_true", help="Disable the VU meter sender")
     # If argv contains unknown flags, argparse will exit and will NOT start the server.
     args = p.parse_args()
@@ -372,7 +374,8 @@ def main() -> int:
     if not args.no_vu:
         from bridge_core.vu_sender import start_vu_sender
 
-        start_vu_sender(str(args.vu_host), int(args.vu_port), float(args.vu_fps), VERBOSE)
+        start_vu_sender(str(args.vu_host), int(args.vu_port), float(args.vu_fps), VERBOSE,
+                        float(args.vu_floor_db), float(args.vu_top_db))
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

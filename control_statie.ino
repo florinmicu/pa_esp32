@@ -736,6 +736,11 @@ static void pcBridgeTask(void *param) {
 #define TRANSPORT_BTN1_X_MAX (TRANSPORT_BTN1_X + TRANSPORT_BTN_W)
 #define TRANSPORT_BTN2_X_MAX (TRANSPORT_BTN2_X + TRANSPORT_BTN_W)
 
+// RPI / PCD metadata rows (size-1 font, 8 px tall): status ("PCD: ONLINE play") and file/format.
+// Kept high, right under the source bar underline (y<65), to leave air above the title (y 99..123).
+#define META_STATUS_Y      67
+#define META_FILE_Y        79
+
 // VU meter (PCD screen only): right column between the TUN button (top bar) and Util (bottom right).
 // Levels come from the PC over UDP (windows_foobar_bridge.py -> bridge_core/vu_sender.py).
 #define VU_UDP_PORT        4210
@@ -1567,17 +1572,17 @@ public:
         // RPI source: show RPi metadata
         tft.setTextSize(1);
         tft.setTextColor(ST77XX_CYAN);
-        tft.fillRect(0, 77, SCREEN_WIDTH, 10, ST77XX_BLACK);
-        tft.setCursor(0, 77);
+        tft.fillRect(0, META_STATUS_Y - 1, SCREEN_WIDTH, 10, ST77XX_BLACK);
+        tft.setCursor(0, META_STATUS_Y);
         tft.print("RPI:");
         tft.print(rpiConnected ? " ONLINE " : " OFFLINE ");
         tft.print(" ");
         tft.print(rpiStateBuf);
         // File/format line uses full width (below the status row).
-        tft.fillRect(0, 88, SCREEN_WIDTH, 10, ST77XX_BLACK);
+        tft.fillRect(0, META_FILE_Y - 1, SCREEN_WIDTH, 10, ST77XX_BLACK);
         tft.setTextColor(ST77XX_WHITE);
         tft.setTextSize(1);
-        tft.setCursor(0, 90);
+        tft.setCursor(0, META_FILE_Y);
         {
           char fileDisp[40];
           fmtShorten(rpiFileBuf, 36, fileDisp, sizeof(fileDisp));
@@ -3734,19 +3739,19 @@ void updatePcNowPlayingUi(bool forceRedraw) {
 
   // Status row (same layout anchors as RPi screen)
   fmRadio.tft.setTextSize(1);
-  fmRadio.tft.fillRect(0, 77, textW, 10, ST77XX_BLACK);
+  fmRadio.tft.fillRect(0, META_STATUS_Y - 1, textW, 10, ST77XX_BLACK);
   fmRadio.tft.setTextColor(ST77XX_CYAN);
-  fmRadio.tft.setCursor(0, 77);
+  fmRadio.tft.setCursor(0, META_STATUS_Y);
   fmRadio.tft.print(fmRadio.sursa == 4 ? "PCA:" : "PCD:");
   fmRadio.tft.print(pcBridgeOk ? " ONLINE " : " OFFLINE ");
   fmRadio.tft.print(" ");
   fmRadio.tft.print(pcStateBuf);
 
   // File / format line uses full width (below the status row).
-  fmRadio.tft.fillRect(0, 88, textW, 10, ST77XX_BLACK);
+  fmRadio.tft.fillRect(0, META_FILE_Y - 1, textW, 10, ST77XX_BLACK);
   fmRadio.tft.setTextSize(1);
   fmRadio.tft.setTextColor(ST77XX_WHITE);
-  fmRadio.tft.setCursor(0, 90);
+  fmRadio.tft.setCursor(0, META_FILE_Y);
   {
     char fileLine[48];
     fmtShorten(pcExtraBuf, textW / 6, fileLine, sizeof(fileLine));  // size-1 font: 6 px/char
@@ -3847,7 +3852,8 @@ void updatePcArtistTicker(bool forceRedraw) {
 // VU_FRAME_MS, so the meter never blocks the UI or floods SPI.
 static WiFiUDP vuUdp;
 static bool vuUdpStarted = false;
-static uint8_t vuTarget[2] = { 0, 0 };          // last received level per channel (0..255)
+static uint8_t vuTarget[2] = { 0, 0 };          // last received average level per channel (0..255) -> bar
+static uint8_t vuPeakIn[2] = { 0, 0 };          // last received peak per channel (0..255) -> peak marker
 static unsigned long vuLastPacketMs = 0;
 static int vuLit[2] = { 0, 0 };                 // segments currently lit (after attack/release)
 static int vuPeak[2] = { 0, 0 };                // peak-hold segment (1-based, 0 = none)
@@ -3907,9 +3913,13 @@ void vuTick() {
     while ((len = vuUdp.parsePacket()) > 0) {
       uint8_t buf[8];
       const int n = vuUdp.read(buf, sizeof(buf));
-      if (n >= 5 && buf[0] == 'V' && buf[1] == 'U' && buf[2] == '1') {
+      if (n >= 5 && buf[0] == 'V' && buf[1] == 'U' && (buf[2] == '1' || buf[2] == '2')) {
+        // VU1: L R (one level, used for bar and peak). VU2: avgL avgR peakL peakR.
         vuTarget[0] = buf[3];
         vuTarget[1] = buf[4];
+        const bool v2 = (buf[2] == '2' && n >= 7);
+        vuPeakIn[0] = v2 ? buf[5] : buf[3];
+        vuPeakIn[1] = v2 ? buf[6] : buf[4];
         vuLastPacketMs = millis();
         vuPacketCount++;
       }
@@ -3941,9 +3951,10 @@ void vuTick() {
       vuLit[ch]--;
       vuLastReleaseMs[ch] = now;
     }
-    // 3) Peak hold, then slow fall.
-    if (vuLit[ch] >= vuPeak[ch]) {
-      vuPeak[ch] = vuLit[ch];
+    // 3) Peak hold (from the separate peak level, never below the bar), then slow fall.
+    const int peakTarget = max(vuLit[ch], stale ? 0 : (vuPeakIn[ch] * VU_SEGMENTS + 127) / 255);
+    if (peakTarget >= vuPeak[ch]) {
+      vuPeak[ch] = peakTarget;
       vuPeakSinceMs[ch] = now;
       vuLastPeakFallMs[ch] = now;
     } else if (now - vuPeakSinceMs[ch] >= VU_PEAK_HOLD_MS && now - vuLastPeakFallMs[ch] >= VU_PEAK_FALL_MS) {
