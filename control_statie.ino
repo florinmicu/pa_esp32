@@ -132,6 +132,7 @@ void pollPcBridge();
 void processPcStatLine(const char *line);
 void updatePcNowPlayingUi(bool forceRedraw);
 void updatePcArtistTicker(bool forceRedraw);
+void drawSourceBadge(const char *name, const char *state, bool online, int maxW, bool force);
 void vuBegin();
 void vuTick();
 void vuInvalidate();
@@ -1677,25 +1678,8 @@ public:
       redrawTransportPrevNextIcons();
       updateRpiTransportPlayIcon(true);
       {
-        // RPI source: show RPi metadata
-        tft.setTextSize(1);
-        tft.setTextColor(ST77XX_CYAN);
-        tft.fillRect(0, META_STATUS_Y - 1, SCREEN_WIDTH, 10, ST77XX_BLACK);
-        tft.setCursor(0, META_STATUS_Y);
-        tft.print("RPI:");
-        tft.print(rpiConnected ? " ONLINE " : " OFFLINE ");
-        tft.print(" ");
-        tft.print(rpiStateBuf);
-        // File/format line uses full width (below the status row).
-        tft.fillRect(0, META_FILE_Y - 1, SCREEN_WIDTH, 10, ST77XX_BLACK);
-        tft.setTextColor(ST77XX_WHITE);
-        tft.setTextSize(1);
-        tft.setCursor(0, META_FILE_Y);
-        {
-          char fileDisp[40];
-          fmtShorten(rpiFileBuf, 36, fileDisp, sizeof(fileDisp));
-          tft.print(fileDisp);
-        }
+        // RPI source: badge "Moode" (colored by player state) instead of the small status/file rows.
+        drawSourceBadge(rpiConnected ? "Moode" : "Moode offline", rpiStateBuf, rpiConnected, SCREEN_WIDTH, true);
         tft.setTextColor(ST77XX_CYAN);
 
         updateRpiTitleTicker(true);
@@ -3852,6 +3836,67 @@ static void copyTrim(char *dst, size_t dstSize, const char *start, const char *e
   dst[n] = '\0';
 }
 
+// Source badge (RPI / PCD screens): a light rounded box with the player name in dark text,
+// replacing the old two small status/file rows. Box color = player state.
+#define BADGE_X          0
+#define BADGE_Y          (META_STATUS_Y - 2)   // 65: right under the source bar underline
+#define BADGE_H          28
+#define BADGE_PAD_X      10
+#define BADGE_BG_PLAY    0x96F2                // light green  (150,220,150)
+#define BADGE_BG_PAUSE   0xEEB1                // light yellow (235,215,140)
+#define BADGE_BG_IDLE    0x8410                // grey         (130,130,130): stopped / offline
+#define BADGE_TEXT       0x10E5                // dark slate   (20,30,40)
+
+void drawSourceBadge(const char *name, const char *state, bool online, int maxW, bool force) {
+  static char lastName[24] = "";
+  static uint16_t lastBg = 0;
+  static int lastMaxW = -1;
+
+  char label[24];
+  const int maxChars = (maxW - 2 * BADGE_PAD_X) / 12;  // size-2 font: 12 px/char
+  fmtShorten((name && *name) ? name : "-", maxChars > 0 ? (size_t)maxChars : 1, label, sizeof(label));
+
+  uint16_t bg = BADGE_BG_IDLE;
+  if (online && rpiPlayingFromState(state)) bg = BADGE_BG_PLAY;
+  else if (online && (streqLower(state, "pause") || streqLower(state, "paused"))) bg = BADGE_BG_PAUSE;
+
+  if (!force && bg == lastBg && maxW == lastMaxW && strcmp(label, lastName) == 0) return;  // no flicker
+  strncpy(lastName, label, sizeof(lastName) - 1);
+  lastName[sizeof(lastName) - 1] = '\0';
+  lastBg = bg;
+  lastMaxW = maxW;
+
+  const int w = (int)strlen(label) * 12 + 2 * BADGE_PAD_X;
+  fmRadio.tft.fillRect(0, BADGE_Y, maxW, BADGE_H + 4, ST77XX_BLACK);  // clear old badge / old text rows
+  fmRadio.tft.fillRoundRect(BADGE_X, BADGE_Y, w, BADGE_H, 6, bg);
+  fmRadio.tft.setTextSize(2);
+  fmRadio.tft.setTextColor(BADGE_TEXT);
+  fmRadio.tft.setCursor(BADGE_X + BADGE_PAD_X, BADGE_Y + (BADGE_H - 16) / 2);
+  fmRadio.tft.print(label);
+}
+
+// Player name for the PCD badge: the bridge sends "foobar: <format/file>" for foobar and the app
+// name ("Edge", "Spotify", ...) for other Windows media apps. Take the part before ':'.
+static void pcPlayerName(char *out, size_t cap) {
+  if (!pcBridgeOk) {
+    strncpy(out, "PC offline", cap - 1);
+    out[cap - 1] = '\0';
+    return;
+  }
+  const char *e = pcExtraBuf;
+  const char *colon = strchr(e, ':');
+  size_t n = colon ? (size_t)(colon - e) : strlen(e);
+  while (n > 0 && e[n - 1] == ' ') n--;
+  if (n == 0 || (n == 1 && e[0] == '-') || streqLower(pcStateBuf, "offline")) {
+    strncpy(out, "PC", cap - 1);
+    out[cap - 1] = '\0';
+    return;
+  }
+  if (n >= cap) n = cap - 1;
+  memcpy(out, e, n);
+  out[n] = '\0';
+}
+
 void updatePcNowPlayingUi(bool forceRedraw) {
   if (standbyState || fmRadio.utilMode) return;
   if (!(fmRadio.sursa == 4 || fmRadio.sursa == 5)) return;
@@ -3860,25 +3905,11 @@ void updatePcNowPlayingUi(bool forceRedraw) {
   // Text rows end at VU_TEXT_W on PCD: the right column belongs to the VU meter.
   const int textW = (fmRadio.sursa == 5) ? VU_TEXT_W : SCREEN_WIDTH;
 
-  // Status row (same layout anchors as RPi screen)
-  fmRadio.tft.setTextSize(1);
-  fmRadio.tft.fillRect(0, META_STATUS_Y - 1, textW, 10, ST77XX_BLACK);
-  fmRadio.tft.setTextColor(ST77XX_CYAN);
-  fmRadio.tft.setCursor(0, META_STATUS_Y);
-  fmRadio.tft.print(fmRadio.sursa == 4 ? "PCA:" : "PCD:");
-  fmRadio.tft.print(pcBridgeOk ? " ONLINE " : " OFFLINE ");
-  fmRadio.tft.print(" ");
-  fmRadio.tft.print(pcStateBuf);
-
-  // File / format line uses full width (below the status row).
-  fmRadio.tft.fillRect(0, META_FILE_Y - 1, textW, 10, ST77XX_BLACK);
-  fmRadio.tft.setTextSize(1);
-  fmRadio.tft.setTextColor(ST77XX_WHITE);
-  fmRadio.tft.setCursor(0, META_FILE_Y);
+  // Source badge: player name, colored by state.
   {
-    char fileLine[48];
-    fmtShorten(pcExtraBuf, textW / 6, fileLine, sizeof(fileLine));  // size-1 font: 6 px/char
-    fmRadio.tft.print(fileLine);
+    char player[24];
+    pcPlayerName(player, sizeof(player));
+    drawSourceBadge(player, pcStateBuf, pcBridgeOk, textW, forceRedraw);
   }
 
   // Title ticker reads pcTitleBuf directly on PCD (no longer mirrored into rpiTitleBuf,

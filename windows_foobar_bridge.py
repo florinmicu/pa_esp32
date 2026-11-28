@@ -251,6 +251,8 @@ def beefweb_state_line() -> str:
                 extra_local = meta_local
             else:
                 extra_local = "-"
+            # The ESP shows the part before ':' as the player name in its source badge.
+            extra_local = "foobar" if extra_local == "-" else f"foobar: {extra_local}"
             return stat_line(st, tit, art, extra_local) + "\n"
 
         url = beefweb_query_player_url()
