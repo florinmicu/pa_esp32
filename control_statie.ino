@@ -35,6 +35,26 @@
 // Loop watchdog timeout (seconds). See end of setup().
 #define LOOP_WDT_TIMEOUT_S 60
 
+// WebServer serves ONE connection at a time and waits up to HTTP_MAX_DATA_WAIT (5 s) for a
+// client to send its request. Browsers open idle "preconnect" sockets that never send anything,
+// so every such socket froze the whole Web UI for ~5 s (measured: 98 ms -> 4933 ms).
+// This subclass drops a connection that sent nothing for WEB_IDLE_DROP_MS; the browser simply
+// opens a new one when it actually needs it. The library itself is not modified.
+#define WEB_IDLE_DROP_MS 300
+class FastWebServer : public WebServer {
+public:
+  explicit FastWebServer(int port) : WebServer(port) {}
+  void handleClient() override {
+    if (_currentStatus == HC_WAIT_READ && _currentClient && !_currentClient.available() &&
+        millis() - _statusChange > WEB_IDLE_DROP_MS) {
+      _currentClient.stop();
+      _currentClient = WiFiClient();
+      _currentStatus = HC_NONE;
+    }
+    WebServer::handleClient();
+  }
+};
+
 // Debug logging can make WebUI feel sluggish (Serial can block).
 // Set to 1 only while diagnosing.
 #ifndef DEBUG_SERIAL_LOGS
@@ -369,6 +389,22 @@ static void webBeginJsonStream(WebServer &srv) {
   srv.send(200, "application/json", "");
 }
 
+// Static HTML pages: one write with Content-Length (the 1 KB chunked version took ~3.3 s for
+// 40 KB) + ETag = firmware build time, so the browser re-downloads only after a reflash.
+// `variant` distinguishes the pages served on the same URL ("/" = standby or main page).
+#define WEB_BUILD_TAG __DATE__ " " __TIME__
+static void webSendProgmemPage(WebServer &srv, const char *contentType, const char *progmem, const char *variant) {
+  String etag = String("\"") + WEB_BUILD_TAG + "-" + variant + "\"";
+  srv.sendHeader("ETag", etag);
+  srv.sendHeader("Cache-Control", "no-cache");  // always revalidate (cheap 304), never stale
+  srv.sendHeader("Connection", "close");
+  if (srv.hasHeader("If-None-Match") && srv.header("If-None-Match") == etag) {
+    srv.send(304);
+    return;
+  }
+  srv.send_P(200, contentType, progmem, strlen_P(progmem));
+}
+
 static void webSendProgmemChunked(WebServer &srv, const char *contentType, const char *progmem) {
   if (!progmem) {
     webSendText(srv, 500, "missing content");
@@ -474,7 +510,7 @@ bool inStandby = false;  // track our current mode
 
 #if defined(ARDUINO_ARCH_ESP32)
 // Forward declaration for global web server instance
-extern WebServer server;
+extern FastWebServer server;
 // Globals defined later; used by background tasks.
 extern bool standbyState;
 extern volatile int lastPcHttpCode;
@@ -847,7 +883,7 @@ constexpr unsigned long AUTO_MODE_SWITCH_DELAY = 10000;
 //------------------------------------
 RTC_DS3231 rtc;
 Preferences preferences;
-WebServer server(80);  // Web server runs on port 80
+FastWebServer server(80);  // Web server on port 80 (drops idle preconnect sockets, see FastWebServer)
 
 // for our "software RTC" in Standby
 static DateTime standbyStartTime;
@@ -4574,6 +4610,11 @@ void setup() {
    *   server.on(\"/preset\", handlePreset);
    * === WEBUI_V1_END ===
    */
+  {
+    // Needed so page handlers can answer 304 Not Modified (see webSendProgmemPage).
+    static const char *kWebHeaders[] = { "If-None-Match" };
+    server.collectHeaders(kWebHeaders, 1);
+  }
   server.begin();
   vuBegin();  // VU meter levels from the PC bridge (UDP)
 #elif ENABLE_WEBUI && !ENABLE_WIFI
@@ -5688,7 +5729,7 @@ void handleRoot() {
 </body>
 </html>
 )rawliteral";
-    webSendProgmemChunked(server, "text/html", ROOT_STANDBY_HTML);
+    webSendProgmemPage(server, "text/html", ROOT_STANDBY_HTML, "standby");
     return;
   }
   webHeadersNoCacheClose(server);
@@ -6620,7 +6661,8 @@ void handleRoot() {
 
     setTimeout(function() {
       refreshState();
-      setInterval(function() { if (!document.hidden) refreshState(); }, 20000);
+      // 3 s (was 20 s): changes made on the device (touch, IR, track change) show up promptly.
+      setInterval(function() { if (!document.hidden) refreshState(); }, 3000);
     }, 500);
     document.addEventListener('visibilitychange', function() {
       if (!document.hidden) refreshState();
@@ -6651,7 +6693,7 @@ void handleRoot() {
 </body>
 </html>
 )rawliteral";
-  webSendProgmemChunked(server, "text/html", ROOT_MAIN_HTML);
+  webSendProgmemPage(server, "text/html", ROOT_MAIN_HTML, "main");
 }
 
 // Add these web handlers near the top-level functions (after your includes and before setup/loop):
