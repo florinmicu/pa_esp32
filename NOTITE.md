@@ -56,8 +56,16 @@ Pagina cere starea la 3 s. Măsurat: pagina 0,4–2,3 s, `/api/v2/state` ~66 ms.
 | `17e8ad5` | Sketch redenumit `control_statie.ino` (și folderul `control_statie`) |
 | `7c5bd58` | Standby/Util: iconița de transport nu mai șterge ziua/data și butoanele „−” |
 
-**Versiune stabilă curentă:** tag `stable-2026-11-28-badge` (commit `f4cfa21`): badge cu numele sursei pe PCD/RPI.
-Binarele în `backup-firmware/stable-2026-11-28-badge/`; restaurarea e la fel ca mai jos, din acel folder.
+**Versiune stabilă curentă:** tag `stable-2026-11-28-spectrum` (commit `3ee75a3`): analizor de spectru (atinge
+coloana ca să comuți VU ↔ analizor) + watchdog de rețea. Binarele în `backup-firmware/stable-2026-11-28-spectrum/`.
+
+**Analizorul** se calculează pe PC (`bridge_core/spectrum_sender.py`: captură WASAPI loopback + FFT, pachete `VS1`
+pe același port UDP). Numărul de benzi se schimbă din `BAND_EDGES`, fără reîncărcarea firmware-ului.
+Necesită pachetele Python `numpy` și `PyAudioWPatch`.
+
+**Watchdog-uri:** cod (60 s, `LOOP_WDT_TIMEOUT_S`) și rețea (`WIFI_DOWN_REBOOT_MS`, 10 min, doar din standby).
+
+**Anterioare:** `stable-2026-11-28-badge` (`f4cfa21`), `-lms` (`227bdfc`), `-web` (`4e19f40`), `-vu` (`d42268d`).
 
 **Anterioare:** `stable-2026-11-28-web` (`4e19f40`, Web UI fluid + YouTube), `stable-2026-11-28-vu` (`d42268d`, VU meter).
 Binarele fiecăreia sunt în folderul cu același nume din `backup-firmware/`.
