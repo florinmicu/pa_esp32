@@ -18,6 +18,10 @@ Stadiul proiectului, ce urmează și întrebările deschise. Se actualizează la
 - Bridge-ul pornește din task-ul Windows **`foobar_bridge`**: la logare, `pythonw.exe`, din acest folder.
   Repornire după modificări în `.py` (fără admin): `Stop-ScheduledTask foobar_bridge; Start-ScheduledTask foobar_bridge`.
 - ESP-ul face polling-ul într-un task separat (`ENABLE_PC_BRIDGE_POLLING 1`), nu în `loop()`.
+- **Nu doar foobar:** dacă foobar nu redă, `/state` ia info din **sesiunea media Windows** (YouTube în browser,
+  Spotify, ...) prin `bridge_core/backends/smtc.py`; câmpul „extra” = numele aplicației (ex. „Edge”), iar
+  Prev/Play/Next merg la aceeași aplicație. Necesită pachetul Python **`winsdk`** (instalat în Python 3.11 al
+  bridge-ului: `py -3.11 -m pip install winsdk`); fără el, bridge-ul merge doar cu foobar.
 
 **Web UI (`http://192.168.7.213`):** serverul `WebServer` servește o conexiune odată. `FastWebServer` (subclasă,
 biblioteca nemodificată) închide după 300 ms conexiunile pe care nu vine nimic (preconnect-ul browserului bloca

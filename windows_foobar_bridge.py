@@ -283,6 +283,60 @@ def beefweb_state_line() -> str:
         return f"STAT|offline|beefweb net|{str(e)}|-\n"
 
 
+# --- foobar first, then any Windows media app (YouTube in a browser, Spotify, ...) ---------------
+# The ESP shows whatever /state returns; /cmd goes to the same source that /state last reported.
+_last_source = "foobar"  # "foobar" | "smtc"
+
+
+def _stat_state(line: str) -> str:
+    parts = (line or "").strip().split("|", 4)
+    return parts[1].strip().lower() if len(parts) >= 2 else "unknown"
+
+
+def combined_state_line() -> str:
+    """
+    Priority: foobar playing > other Windows media app playing > foobar paused > app paused > foobar line.
+    For Windows media apps the `extra` field carries the app name (e.g. "Edge").
+    """
+    global _last_source
+    from bridge_core.backends import smtc
+
+    fb = beefweb_state_line()
+    fb_st = _stat_state(fb)
+    if fb_st == "play":
+        _last_source = "foobar"
+        return fb
+
+    info = smtc.get_info()
+    # foobar2000 v2 also publishes to Windows media controls; don't show it twice as "another app".
+    if info is not None and info.app == "foobar":
+        info = None
+    if info is not None and info.state == "play":
+        _last_source = "smtc"
+        return stat_line(info.state, info.title, info.artist, info.app) + "\n"
+    if fb_st == "pause":
+        _last_source = "foobar"
+        return fb
+    if info is not None and info.state == "pause":
+        _last_source = "smtc"
+        return stat_line(info.state, info.title, info.artist, info.app) + "\n"
+    _last_source = "foobar"
+    return fb
+
+
+def combined_control(cmd: str) -> None:
+    from bridge_core.backends import smtc
+
+    if _last_source == "smtc":
+        smtc.control(cmd)
+        return
+    try:
+        beefweb_control(cmd)
+    except Exception:
+        # foobar not reachable (closed) -> control the Windows media app instead.
+        smtc.control(cmd)
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "foobar-bridge/1.1"
 
@@ -308,7 +362,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, "ok\n")
             return
         if path == "/state":
-            self._send(200, beefweb_state_line())
+            self._send(200, combined_state_line())
             return
         if path != "/cmd":
             self._send(404, "not found\n")
@@ -321,9 +375,9 @@ class Handler(BaseHTTPRequestHandler):
             if not is_supported_transport(cmd):
                 self._send(400, "bad cmd\n")
                 return
-            beefweb_control(cmd)
+            combined_control(cmd)
         except Exception as e:
-            self._send(502, f"beefweb error: {e}\n")
+            self._send(502, f"control error: {e}\n")
             return
 
         self._send(200, "ok\n")
