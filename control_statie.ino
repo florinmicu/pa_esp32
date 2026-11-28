@@ -53,6 +53,9 @@ public:
     }
     WebServer::handleClient();
   }
+  // TCP_NODELAY for every accepted connection (applied by WiFiServer on accept). With Nagle on,
+  // each segment waited for Windows' delayed ACK (~140 ms/segment => 40 KB page in ~3.9 s).
+  void enableNoDelay() { _server.setNoDelay(true); }
 };
 
 // Debug logging can make WebUI feel sluggish (Serial can block).
@@ -402,7 +405,29 @@ static void webSendProgmemPage(WebServer &srv, const char *contentType, const ch
     srv.send(304);
     return;
   }
-  srv.send_P(200, contentType, progmem, strlen_P(progmem));
+  // Headers with the exact Content-Length, then the body written by us in MSS-sized pieces,
+  // checking how much each write really sent. send_P() hands the whole 40 KB to one
+  // WiFiClient::write(), which gives up after a few retries when the socket is busy and
+  // silently truncates the page ("loads incompletely").
+  const size_t total = strlen_P(progmem);
+  srv.setContentLength(total);
+  srv.send(200, contentType, "");
+  WiFiClient client = srv.client();
+  static uint8_t piece[1436];
+  size_t off = 0;
+  uint32_t lastProgressMs = millis();
+  while (off < total && client.connected()) {
+    const size_t n = (total - off < sizeof(piece)) ? (total - off) : sizeof(piece);
+    memcpy_P(piece, progmem + off, n);
+    const size_t w = client.write(piece, n);
+    if (w > 0) {
+      off += w;
+      lastProgressMs = millis();
+    } else {
+      if (millis() - lastProgressMs > 5000) break;  // peer stalled: give up, don't hang the web task
+      delay(2);
+    }
+  }
 }
 
 static void webSendProgmemChunked(WebServer &srv, const char *contentType, const char *progmem) {
@@ -4616,6 +4641,7 @@ void setup() {
     server.collectHeaders(kWebHeaders, 1);
   }
   server.begin();
+  server.enableNoDelay();
   vuBegin();  // VU meter levels from the PC bridge (UDP)
 #elif ENABLE_WEBUI && !ENABLE_WIFI
   Serial.println("[WebUI] skipped — ENABLE_WIFI=0");
