@@ -22,6 +22,7 @@
 #include <TDA7439.h>
 #include <ArduinoOTA.h>
 #include <ESPmDNS.h>
+#include <WiFiUdp.h>
 #include <IRremote.h> // Add this at the top if not already present
 #include <Adafruit_MCP23X17.h>
 #if defined(ARDUINO_ARCH_ESP32)
@@ -107,6 +108,9 @@ bool sendPcCommand(const char *cmd);
 void pollPcBridge();
 void processPcStatLine(const char *line);
 void updatePcNowPlayingUi(bool forceRedraw);
+void vuBegin();
+void vuTick();
+void vuInvalidate();
 void setPcAnalogUi(bool enabled, bool persistPrefs = true);
 void handlePc();
 extern bool standbyState;
@@ -730,6 +734,24 @@ static void pcBridgeTask(void *param) {
 #define TRANSPORT_BTN0_X_MAX (TRANSPORT_BTN0_X + TRANSPORT_BTN_W)
 #define TRANSPORT_BTN1_X_MAX (TRANSPORT_BTN1_X + TRANSPORT_BTN_W)
 #define TRANSPORT_BTN2_X_MAX (TRANSPORT_BTN2_X + TRANSPORT_BTN_W)
+
+// VU meter (PCD screen only): right column between the TUN button (top bar) and Util (bottom right).
+// Levels come from the PC over UDP (windows_foobar_bridge.py -> bridge_core/vu_sender.py).
+#define VU_UDP_PORT        4210
+#define VU_X0              (TRANSPORT_BTN2_X_MAX + 6)   // 220: right of the transport buttons
+#define VU_X1              (SCREEN_WIDTH - 2)           // 318
+#define VU_Y0              64                            // below the top source bar + underline
+#define VU_Y1              196                           // above the volume bar / Util button
+#define VU_TEXT_W          TRANSPORT_BTN2_X_MAX          // PCD text rows must stay left of the VU column
+#define VU_SEGMENTS        22                            // segments per bar (6 px each: 5 lit + 1 gap)
+#define VU_SEG_PITCH       6
+#define VU_RED_SEGS        3                             // top segments drawn red   (~ -6..0 dBFS)
+#define VU_YELLOW_SEGS     5                             // next ones drawn yellow
+#define VU_TIMEOUT_MS      500                           // no packet for this long => bars fall to 0
+#define VU_FRAME_MS        33                            // max ~30 redraws/s
+#define VU_RELEASE_MS      35                            // bar falls 1 segment per this interval
+#define VU_PEAK_HOLD_MS    700                           // peak marker holds, then falls
+#define VU_PEAK_FALL_MS    80
 
 #define CUSTOM_GREY 0x7BEF
 #define CUSTOM_LIGHTGREY 0xC618
@@ -1598,6 +1620,7 @@ public:
       redrawTransportPrevNextIcons();
       updateRpiTransportPlayIcon(true);
       updatePcNowPlayingUi(true);
+      vuInvalidate();  // the content clear above wiped the VU column; vuTick() repaints it
     } else {
       tft.setTextColor(ST77XX_WHITE);
       tft.setTextSize(3);
@@ -2393,10 +2416,14 @@ void updateRpiTitleTicker(bool forceRedraw) {
   static unsigned long lastTickMs = 0;
   const unsigned long TITLE_SCROLL_STEP_MS = 300UL;
 
-  if (standbyState || fmRadio.utilMode || (fmRadio.sursa != 3)) return;
+  // RPI (3) shows the Moode title, PCD (5) the foobar title. PCD shares the row with the VU
+  // column on the right, so its text window is narrower (see VU_TEXT_W).
+  if (standbyState || fmRadio.utilMode || (fmRadio.sursa != 3 && fmRadio.sursa != 5)) return;
+  const bool onPcd = (fmRadio.sursa == 5);
+  const char *titleSrc = onPcd ? pcTitleBuf : rpiTitleBuf;
 
   char baseTitle[sizeof(rpiTitleBuf)];
-  strncpy(baseTitle, rpiTitleBuf, sizeof(baseTitle) - 1);
+  strncpy(baseTitle, titleSrc, sizeof(baseTitle) - 1);
   baseTitle[sizeof(baseTitle) - 1] = '\0';
   // trim in-place
   char *b = baseTitle;
@@ -2409,7 +2436,10 @@ void updateRpiTitleTicker(bool forceRedraw) {
     bl = 1;
   }
 
-  if (forceRedraw || strcmp(b, lastBaseTitle) != 0) {
+  static bool lastOnPcd = false;
+  const bool titleChanged = forceRedraw || strcmp(b, lastBaseTitle) != 0 || onPcd != lastOnPcd;
+  lastOnPcd = onPcd;
+  if (titleChanged) {
     strncpy(lastBaseTitle, b, sizeof(lastBaseTitle) - 1);
     lastBaseTitle[sizeof(lastBaseTitle) - 1] = '\0';
     // Separator must be non-empty so scrolling shows a pause between repeats.
@@ -2419,14 +2449,16 @@ void updateRpiTitleTicker(bool forceRedraw) {
     lastTickMs = 0;
   }
 
-  const size_t windowLen = 30;
+  // Size-2 font = 12 px per char.
+  const size_t windowLen = onPcd ? (size_t)(VU_TEXT_W / 12) : 30;
   bool longTitle = (strlen(lastBaseTitle) > windowLen);
   unsigned long now = millis();
   if (!longTitle) {
-    // Static title: redraw only when forced or when base changed (handled above).
-    if (!forceRedraw) return;
+    // Static title: redraw only when forced or when the title changed.
+    // (Before: a title change from loop() was detected but never drawn.)
+    if (!titleChanged) return;
   } else {
-    if (!forceRedraw) {
+    if (!titleChanged) {
       if (now - lastTickMs < TITLE_SCROLL_STEP_MS) return;
     }
     lastTickMs = now;
@@ -2454,7 +2486,7 @@ void updateRpiTitleTicker(bool forceRedraw) {
   // #region agent log: H5 ticker redraw spikes
   uint32_t t0 = micros();
   // #endregion
-  fmRadio.tft.fillRect(0, 99, SCREEN_WIDTH, 24, ST77XX_BLACK);
+  fmRadio.tft.fillRect(0, 99, onPcd ? VU_TEXT_W : SCREEN_WIDTH, 24, ST77XX_BLACK);
   fmRadio.tft.setTextColor(ST77XX_YELLOW);
   fmRadio.tft.setTextSize(2);
   fmRadio.tft.setCursor(0, 101);
@@ -3696,9 +3728,12 @@ void updatePcNowPlayingUi(bool forceRedraw) {
   if (!(fmRadio.sursa == 4 || fmRadio.sursa == 5)) return;
   if (fmRadio.sursa == 4 && pcAnalogUi) return;
 
+  // Text rows end at VU_TEXT_W on PCD: the right column belongs to the VU meter.
+  const int textW = (fmRadio.sursa == 5) ? VU_TEXT_W : SCREEN_WIDTH;
+
   // Status row (same layout anchors as RPi screen)
   fmRadio.tft.setTextSize(1);
-  fmRadio.tft.fillRect(0, 77, SCREEN_WIDTH, 10, ST77XX_BLACK);
+  fmRadio.tft.fillRect(0, 77, textW, 10, ST77XX_BLACK);
   fmRadio.tft.setTextColor(ST77XX_CYAN);
   fmRadio.tft.setCursor(0, 77);
   fmRadio.tft.print(fmRadio.sursa == 4 ? "PCA:" : "PCD:");
@@ -3707,30 +3742,162 @@ void updatePcNowPlayingUi(bool forceRedraw) {
   fmRadio.tft.print(pcStateBuf);
 
   // File / format line uses full width (below the status row).
-  fmRadio.tft.fillRect(0, 88, SCREEN_WIDTH, 10, ST77XX_BLACK);
+  fmRadio.tft.fillRect(0, 88, textW, 10, ST77XX_BLACK);
   fmRadio.tft.setTextSize(1);
   fmRadio.tft.setTextColor(ST77XX_WHITE);
   fmRadio.tft.setCursor(0, 90);
   {
     char fileLine[48];
-    fmtShorten(pcExtraBuf, 40, fileLine, sizeof(fileLine));
+    fmtShorten(pcExtraBuf, textW / 6, fileLine, sizeof(fileLine));  // size-1 font: 6 px/char
     fmRadio.tft.print(fileLine);
   }
 
-  // Title ticker uses rpiTitleBuf path; mirror foobar title into rpiTitleBuf while on PC source.
-  strncpy(rpiTitleBuf, pcTitleBuf, sizeof(rpiTitleBuf) - 1);
-  rpiTitleBuf[sizeof(rpiTitleBuf) - 1] = '\0';
+  // Title ticker reads pcTitleBuf directly on PCD (no longer mirrored into rpiTitleBuf,
+  // which Moode UART traffic could overwrite while on PCD).
   updateRpiTitleTicker(forceRedraw);
 
   // Artist line (same band as RPi)
-  fmRadio.tft.fillRect(0, 123, SCREEN_WIDTH, 20, ST77XX_BLACK);
+  fmRadio.tft.fillRect(0, 123, textW, 20, ST77XX_BLACK);
   fmRadio.tft.setTextSize(2);
   fmRadio.tft.setTextColor(ST77XX_WHITE);
   fmRadio.tft.setCursor(0, 125);
   {
     char artistDisp[40];
-    fmtShorten(pcArtistBuf, 30, artistDisp, sizeof(artistDisp));
+    fmtShorten(pcArtistBuf, textW / 12, artistDisp, sizeof(artistDisp));  // size-2 font: 12 px/char
     fmRadio.tft.print(artistDisp);
+  }
+}
+
+//------------------------------------
+// VU meter (PCD screen, right column)
+//------------------------------------
+// The PC bridge sends b"VU1" + L + R at ~30 Hz (0..255 on a -48..0 dBFS scale, see vu_sender.py).
+// Drawing is incremental: only segments whose state changed are repainted, at most every
+// VU_FRAME_MS, so the meter never blocks the UI or floods SPI.
+static WiFiUDP vuUdp;
+static bool vuUdpStarted = false;
+static uint8_t vuTarget[2] = { 0, 0 };          // last received level per channel (0..255)
+static unsigned long vuLastPacketMs = 0;
+static int vuLit[2] = { 0, 0 };                 // segments currently lit (after attack/release)
+static int vuPeak[2] = { 0, 0 };                // peak-hold segment (1-based, 0 = none)
+static unsigned long vuPeakSinceMs[2] = { 0, 0 };
+static unsigned long vuLastReleaseMs[2] = { 0, 0 };
+static unsigned long vuLastPeakFallMs[2] = { 0, 0 };
+static int vuDrawnLit[2] = { -1, -1 };          // what is on screen (-1 = frame must be redrawn)
+static int vuDrawnPeak[2] = { -1, -1 };
+static bool vuWasActive = false;
+static unsigned long vuLastFrameMs = 0;
+static uint32_t vuPacketCount = 0;              // diagnostics (Serial / future WebUI)
+
+void vuBegin() {
+  if (vuUdpStarted) return;
+  vuUdpStarted = (vuUdp.begin(VU_UDP_PORT) == 1);
+  Serial.printf("[VU] UDP %u %s\n", VU_UDP_PORT, vuUdpStarted ? "listening" : "FAILED");
+}
+
+// Force a full repaint of the VU frame (called after the PCD screen was cleared).
+void vuInvalidate() {
+  vuDrawnLit[0] = vuDrawnLit[1] = -1;
+  vuDrawnPeak[0] = vuDrawnPeak[1] = -1;
+}
+
+static inline int vuBarX(int ch) {
+  // Two bars, centered in the column with a gap between them.
+  const int areaW = VU_X1 - VU_X0 + 1;
+  const int barW = (areaW - 12) / 2;            // 12 px total for outer margins + center gap
+  return VU_X0 + 3 + ch * (barW + 6);
+}
+
+static inline int vuBarW() {
+  return (VU_X1 - VU_X0 + 1 - 12) / 2;
+}
+
+// Segment i (1 = bottom .. VU_SEGMENTS = top).
+static uint16_t vuSegColor(int i, bool lit) {
+  const bool red = i > VU_SEGMENTS - VU_RED_SEGS;
+  const bool yellow = !red && i > VU_SEGMENTS - VU_RED_SEGS - VU_YELLOW_SEGS;
+  if (lit) return red ? ST77XX_RED : (yellow ? ST77XX_YELLOW : ST77XX_GREEN);
+  return red ? 0x3000 : (yellow ? 0x3180 : 0x0180);  // dim versions for unlit segments
+}
+
+static void vuDrawSeg(int ch, int i, bool lit) {
+  const int y = VU_Y1 - i * VU_SEG_PITCH + 1;   // 5 px segment + 1 px gap
+  fmRadio.tft.fillRect(vuBarX(ch), y, vuBarW(), VU_SEG_PITCH - 1, vuSegColor(i, lit));
+}
+
+static bool vuScreenActive() {
+  return !standbyState && !fmRadio.utilMode && fmRadio.sursa == 5;
+}
+
+void vuTick() {
+  // 1) Drain all pending packets; keep only the newest levels.
+  if (vuUdpStarted) {
+    int len;
+    while ((len = vuUdp.parsePacket()) > 0) {
+      uint8_t buf[8];
+      const int n = vuUdp.read(buf, sizeof(buf));
+      if (n >= 5 && buf[0] == 'V' && buf[1] == 'U' && buf[2] == '1') {
+        vuTarget[0] = buf[3];
+        vuTarget[1] = buf[4];
+        vuLastPacketMs = millis();
+        vuPacketCount++;
+      }
+    }
+  }
+
+  const bool active = vuScreenActive();
+  if (!active) {
+    vuWasActive = false;
+    return;  // other screens own that area; nothing to draw
+  }
+  if (!vuWasActive) {
+    vuWasActive = true;
+    vuInvalidate();
+  }
+
+  const unsigned long now = millis();
+  if (now - vuLastFrameMs < VU_FRAME_MS && vuDrawnLit[0] >= 0) return;
+  vuLastFrameMs = now;
+
+  const bool stale = (now - vuLastPacketMs) > VU_TIMEOUT_MS;
+  for (int ch = 0; ch < 2; ch++) {
+    // 2) Level -> segments, fast attack, slow release.
+    const int target = stale ? 0 : (vuTarget[ch] * VU_SEGMENTS + 127) / 255;
+    if (target >= vuLit[ch]) {
+      vuLit[ch] = target;
+      vuLastReleaseMs[ch] = now;
+    } else if (now - vuLastReleaseMs[ch] >= VU_RELEASE_MS) {
+      vuLit[ch]--;
+      vuLastReleaseMs[ch] = now;
+    }
+    // 3) Peak hold, then slow fall.
+    if (vuLit[ch] >= vuPeak[ch]) {
+      vuPeak[ch] = vuLit[ch];
+      vuPeakSinceMs[ch] = now;
+      vuLastPeakFallMs[ch] = now;
+    } else if (now - vuPeakSinceMs[ch] >= VU_PEAK_HOLD_MS && now - vuLastPeakFallMs[ch] >= VU_PEAK_FALL_MS) {
+      vuPeak[ch]--;
+      vuLastPeakFallMs[ch] = now;
+    }
+
+    // 4) Repaint only what changed. Segment i is lit if it is part of the bar or is the peak marker.
+    auto isLit = [&](int i) { return i <= vuLit[ch] || i == vuPeak[ch]; };
+    if (vuDrawnLit[ch] < 0) {
+      for (int i = 1; i <= VU_SEGMENTS; i++) vuDrawSeg(ch, i, isLit(i));
+    } else {
+      // Bar range that changed...
+      const int lo = min(vuDrawnLit[ch], vuLit[ch]) + 1;
+      const int hi = max(vuDrawnLit[ch], vuLit[ch]);
+      for (int i = lo; i <= hi; i++) vuDrawSeg(ch, i, isLit(i));
+      // ...plus the old and new peak marker segments, if outside that range.
+      const int oldPeak = vuDrawnPeak[ch];
+      if (oldPeak != vuPeak[ch]) {
+        if (oldPeak >= 1 && (oldPeak < lo || oldPeak > hi)) vuDrawSeg(ch, oldPeak, isLit(oldPeak));
+        if (vuPeak[ch] >= 1 && (vuPeak[ch] < lo || vuPeak[ch] > hi)) vuDrawSeg(ch, vuPeak[ch], true);
+      }
+    }
+    vuDrawnLit[ch] = vuLit[ch];
+    vuDrawnPeak[ch] = vuPeak[ch];
   }
 }
 
@@ -4292,6 +4459,7 @@ void setup() {
    * === WEBUI_V1_END ===
    */
   server.begin();
+  vuBegin();  // VU meter levels from the PC bridge (UDP)
 #elif ENABLE_WEBUI && !ENABLE_WIFI
   Serial.println("[WebUI] skipped — ENABLE_WIFI=0");
 #endif
@@ -5270,6 +5438,7 @@ void loop() {
     if (nowMs - lastStandbyI2cScan >= 2000UL) {
       refreshI2cPresence();
       probeTouchHealth();
+      vuTick();  // standby: just drains queued VU packets (draws nothing)
       lastStandbyI2cScan = nowMs;
     }
     if (nowMs - lastStandbyUpdate >= 500) {
@@ -5284,6 +5453,7 @@ void loop() {
   // #region agent log: H3 measure non-RPi loop work
   { uint32_t t0 = micros(); fmRadio.update(); uint32_t dt = micros() - t0; if (dt > profFmUpdateUsMax) profFmUpdateUsMax = dt; }
   { uint32_t t0 = micros(); checkTouch();    uint32_t dt = micros() - t0; if (dt > profTouchUsMax)    profTouchUsMax = dt; }
+  vuTick();  // VU meter (draws only on the PCD screen; always drains UDP packets)
   { uint32_t t0 = micros(); showTime();      uint32_t dt = micros() - t0; if (dt > profShowTimeUsMax)  profShowTimeUsMax = dt; }
   // #endregion
 

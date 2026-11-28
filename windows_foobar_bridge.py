@@ -346,6 +346,11 @@ def main() -> int:
     p.add_argument("--host", default="0.0.0.0", help="Listen address (default: 0.0.0.0)")
     p.add_argument("--port", type=int, default=8765, help="Listen port (default: 8765)")
     p.add_argument("--verbose", action="store_true", help="Enable request logging and startup prints")
+    # VU meter: PC output peak levels -> ESP over UDP (see bridge_core/vu_sender.py).
+    p.add_argument("--vu-host", default="192.168.7.213", help="ESP address for VU packets (default: 192.168.7.213)")
+    p.add_argument("--vu-port", type=int, default=4210, help="ESP UDP port for VU packets (default: 4210)")
+    p.add_argument("--vu-fps", type=float, default=30.0, help="VU packets per second (default: 30)")
+    p.add_argument("--no-vu", action="store_true", help="Disable the VU meter sender")
     # If argv contains unknown flags, argparse will exit and will NOT start the server.
     args = p.parse_args()
 
@@ -364,6 +369,10 @@ def main() -> int:
         print(f"foobar bridge listening on http://{host}:{port}")
         print(f"try: http://127.0.0.1:{port}/health")
         print(f"beefweb: http://{BEEFWEB_HOST}:{BEEFWEB_PORT}/ (state via http://127.0.0.1:{port}/state)")
+    if not args.no_vu:
+        from bridge_core.vu_sender import start_vu_sender
+
+        start_vu_sender(str(args.vu_host), int(args.vu_port), float(args.vu_fps), VERBOSE)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
