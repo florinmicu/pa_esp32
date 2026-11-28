@@ -19,6 +19,11 @@ Stadiul proiectului, ce urmează și întrebările deschise. Se actualizează la
   Repornire după modificări în `.py` (fără admin): `Stop-ScheduledTask foobar_bridge; Start-ScheduledTask foobar_bridge`.
 - ESP-ul face polling-ul într-un task separat (`ENABLE_PC_BRIDGE_POLLING 1`), nu în `loop()`.
 
+**Web UI (`http://192.168.7.213`):** serverul `WebServer` servește o conexiune odată. `FastWebServer` (subclasă,
+biblioteca nemodificată) închide după 300 ms conexiunile pe care nu vine nimic (preconnect-ul browserului bloca
+totul ~5 s), `TCP_NODELAY` e activ, pagina se trimite bucată cu bucată verificat, cu ETag (reîncărcare = 304).
+Pagina cere starea la 3 s. Măsurat: pagina 0,4–2,3 s, `/api/v2/state` ~66 ms.
+
 **VU meter (PCD, coloana din dreapta):** bridge-ul citește nivelul ieșirii audio implicite din Windows
 (`bridge_core/win_peak_meter.py`, fără biblioteci noi) și îl trimite prin UDP la ESP, port 4210, 40 pachete/s
 (`bridge_core/vu_sender.py`, format `VU2`). Pur decorativ: scala e auto-adaptivă la fiecare melodie.
