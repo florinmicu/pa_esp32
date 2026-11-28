@@ -396,6 +396,10 @@ static void webBeginJsonStream(WebServer &srv) {
 // 40 KB) + ETag = firmware build time, so the browser re-downloads only after a reflash.
 // `variant` distinguishes the pages served on the same URL ("/" = standby or main page).
 #define WEB_BUILD_TAG __DATE__ " " __TIME__
+// Page-send diagnostics (reported in /api/v2/state diag.page): last full send, worst single
+// stall (a write that made no progress), writes that sent 0 bytes, and incomplete sends.
+static volatile uint32_t webPageLastMs = 0, webPageMaxMs = 0, webPageMaxStallMs = 0;
+static volatile uint32_t webPageZeroWrites = 0, webPageIncomplete = 0, webPageSends = 0;
 static void webSendProgmemPage(WebServer &srv, const char *contentType, const char *progmem, const char *variant) {
   String etag = String("\"") + WEB_BUILD_TAG + "-" + variant + "\"";
   srv.sendHeader("ETag", etag);
@@ -415,19 +419,28 @@ static void webSendProgmemPage(WebServer &srv, const char *contentType, const ch
   WiFiClient client = srv.client();
   static uint8_t piece[1436];
   size_t off = 0;
-  uint32_t lastProgressMs = millis();
+  const uint32_t t0 = millis();
+  uint32_t lastProgressMs = t0;
   while (off < total && client.connected()) {
     const size_t n = (total - off < sizeof(piece)) ? (total - off) : sizeof(piece);
     memcpy_P(piece, progmem + off, n);
+    const uint32_t tw = millis();
     const size_t w = client.write(piece, n);
+    const uint32_t wDur = millis() - tw;
+    if (wDur > webPageMaxStallMs) webPageMaxStallMs = wDur;
     if (w > 0) {
       off += w;
       lastProgressMs = millis();
     } else {
+      webPageZeroWrites++;
       if (millis() - lastProgressMs > 5000) break;  // peer stalled: give up, don't hang the web task
       delay(2);
     }
   }
+  webPageSends++;
+  webPageLastMs = millis() - t0;
+  if (webPageLastMs > webPageMaxMs) webPageMaxMs = webPageLastMs;
+  if (off < total) webPageIncomplete++;
 }
 
 static void webSendProgmemChunked(WebServer &srv, const char *contentType, const char *progmem) {
@@ -2448,6 +2461,12 @@ static void sendStateV2Json(WebServer &srv) {
   w.write("\"webTaskMaxUs\":"); w.writeInt((long)webTaskMaxUs); w.write(",");
   w.write("\"webTaskLoops\":"); w.writeInt((long)webTaskLoops); w.write(",");
   w.write("\"webTaskLastMs\":"); w.writeInt((long)webTaskLastMs); w.write(",");
+  w.write("\"page\":{\"sends\":"); w.writeInt((long)webPageSends);
+  w.write(",\"lastMs\":"); w.writeInt((long)webPageLastMs);
+  w.write(",\"maxMs\":"); w.writeInt((long)webPageMaxMs);
+  w.write(",\"maxStallMs\":"); w.writeInt((long)webPageMaxStallMs);
+  w.write(",\"zeroWrites\":"); w.writeInt((long)webPageZeroWrites);
+  w.write(",\"incomplete\":"); w.writeInt((long)webPageIncomplete); w.write("},");
   w.write("\"vu\":{\"packets\":"); w.writeInt((long)vuDiagPackets);
   w.write(",\"maxLoopGapMs\":"); w.writeInt((long)vuDiagMaxGapMs); w.write("},");
   vuDiagMaxGapMs = 0;
@@ -3922,10 +3941,22 @@ static bool vuWasActive = false;
 static unsigned long vuLastFrameMs = 0;
 static uint32_t vuPacketCount = 0;              // diagnostics (Serial / future WebUI)
 
+// The UDP socket is open ONLY while the PCD screen is shown (see vuTick). The PC keeps sending
+// ~40 packets/s while music plays, also when the station is in standby or on another source;
+// with the socket open those packets queued up in lwIP buffers shared with TCP, and the Web UI
+// stalled for seconds after power-on. With the port closed, lwIP drops them immediately.
 void vuBegin() {
-  if (vuUdpStarted) return;
-  vuUdpStarted = (vuUdp.begin(VU_UDP_PORT) == 1);
-  Serial.printf("[VU] UDP %u %s\n", VU_UDP_PORT, vuUdpStarted ? "listening" : "FAILED");
+  Serial.printf("[VU] enabled (UDP %u, opened only on the PCD screen)\n", VU_UDP_PORT);
+}
+
+static void vuSetSocketOpen(bool open) {
+  if (open == vuUdpStarted) return;
+  if (open) {
+    vuUdpStarted = (vuUdp.begin(VU_UDP_PORT) == 1);
+  } else {
+    vuUdp.stop();
+    vuUdpStarted = false;
+  }
 }
 
 // Force a full repaint of the VU frame (called after the PCD screen was cleared).
@@ -3991,6 +4022,9 @@ void vuTick() {
     if (lastCallMs != 0 && t - lastCallMs > vuDiagMaxGapMs) vuDiagMaxGapMs = t - lastCallMs;
     lastCallMs = t;
   }
+  const bool active = vuScreenActive();
+  vuSetSocketOpen(active);
+
   // 1) Drain all pending packets; keep only the newest levels.
   if (vuUdpStarted) {
     int len;
@@ -4011,7 +4045,6 @@ void vuTick() {
     }
   }
 
-  const bool active = vuScreenActive();
   if (!active) {
     vuWasActive = false;
     return;  // other screens own that area; nothing to draw
