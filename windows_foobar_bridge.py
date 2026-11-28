@@ -297,11 +297,20 @@ def _stat_state(line: str) -> str:
 
 def combined_state_line() -> str:
     """
-    Priority: foobar playing > other Windows media app playing > foobar paused > app paused > foobar line.
-    For Windows media apps the `extra` field carries the app name (e.g. "Edge").
+    Whatever is actually playing wins: foobar > Squeezelite/LMS > any Windows media app
+    (YouTube, Spotify, ...). If nothing plays, the same order decides which paused player to show.
+    `extra` carries the player name, which the ESP shows in its source badge.
     """
     global _last_source
-    from bridge_core.backends import smtc
+    from bridge_core.backends import lms, smtc
+
+    def smtc_info():
+        info = smtc.get_info()
+        # foobar2000 v2 and Squeezelite-X may also publish to Windows media controls; those are
+        # already covered by their own backends, so don't show them twice.
+        if info is not None and info.app.lower() in ("foobar", "squeezelitex", "squeezelite"):
+            return None
+        return info
 
     fb = beefweb_state_line()
     fb_st = _stat_state(fb)
@@ -309,16 +318,22 @@ def combined_state_line() -> str:
         _last_source = "foobar"
         return fb
 
-    info = smtc.get_info()
-    # foobar2000 v2 also publishes to Windows media controls; don't show it twice as "another app".
-    if info is not None and info.app == "foobar":
-        info = None
+    lms_info = lms.get_info()
+    if lms_info is not None and lms_info.state == "play":
+        _last_source = "lms"
+        return stat_line(lms_info.state, lms_info.title, lms_info.artist, lms_info.player) + "\n"
+
+    info = smtc_info()
     if info is not None and info.state == "play":
         _last_source = "smtc"
         return stat_line(info.state, info.title, info.artist, info.app) + "\n"
+
     if fb_st == "pause":
         _last_source = "foobar"
         return fb
+    if lms_info is not None and lms_info.state == "pause":
+        _last_source = "lms"
+        return stat_line(lms_info.state, lms_info.title, lms_info.artist, lms_info.player) + "\n"
     if info is not None and info.state == "pause":
         _last_source = "smtc"
         return stat_line(info.state, info.title, info.artist, info.app) + "\n"
@@ -327,8 +342,11 @@ def combined_state_line() -> str:
 
 
 def combined_control(cmd: str) -> None:
-    from bridge_core.backends import smtc
+    from bridge_core.backends import lms, smtc
 
+    if _last_source == "lms":
+        lms.control(cmd)
+        return
     if _last_source == "smtc":
         smtc.control(cmd)
         return

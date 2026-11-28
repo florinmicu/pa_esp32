@@ -18,6 +18,10 @@ Stadiul proiectului, ce urmează și întrebările deschise. Se actualizează la
 - Bridge-ul pornește din task-ul Windows **`foobar_bridge`**: la logare, `pythonw.exe`, din acest folder.
   Repornire după modificări în `.py` (fără admin): `Stop-ScheduledTask foobar_bridge; Start-ScheduledTask foobar_bridge`.
 - ESP-ul face polling-ul într-un task separat (`ENABLE_PC_BRIDGE_POLLING 1`), nu în `loop()`.
+- **Squeezelite-X / LMS:** player-ul de pe PC e comandat de serverul **Lyrion (LMS)** de pe NAS, `192.168.7.100:9000`
+  (`bridge_core/backends/lms.py`, JSON-RPC). Autentificarea serverului e dezactivată (Settings → Server → Security);
+  dacă o reactivezi, pune `LMS_USER` / `LMS_PASSWORD` ca variabile de mediu pentru task-ul bridge-ului.
+  Player-ul e găsit automat după IP-ul acestui PC, deci redenumirea lui nu strică nimic.
 - **Nu doar foobar:** dacă foobar nu redă, `/state` ia info din **sesiunea media Windows** (YouTube în browser,
   Spotify, ...) prin `bridge_core/backends/smtc.py`; câmpul „extra” = numele aplicației (ex. „Edge”), iar
   Prev/Play/Next merg la aceeași aplicație. Necesită pachetul Python **`winsdk`** (instalat în Python 3.11 al
