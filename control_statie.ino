@@ -4008,19 +4008,13 @@ static unsigned long vuLastFrameMs = 0;
 static uint32_t vuPacketCount = 0;
 bool vuSpectrumMode = false;                      // chosen by tapping the meter; VU is the default
 
+// The socket stays open for good. Closing it outside the PCD screen (an earlier attempt at
+// sparing lwIP) left it shut: repeated stop()/begin() stopped re-binding and the meter went dead.
+// Packets are cheap to drop here, and lwIP queues at most a handful of them anyway.
 void vuBegin() {
   vuInvalidate();
-  Serial.printf("[VU] enabled (UDP %u, opened only on the PCD screen)\n", VU_UDP_PORT);
-}
-
-static void vuSetSocketOpen(bool open) {
-  if (open == vuUdpStarted) return;
-  if (open) {
-    vuUdpStarted = (vuUdp.begin(VU_UDP_PORT) == 1);
-  } else {
-    vuUdp.stop();
-    vuUdpStarted = false;
-  }
+  vuUdpStarted = (vuUdp.begin(VU_UDP_PORT) == 1);
+  Serial.printf("[VU] UDP %u %s\n", VU_UDP_PORT, vuUdpStarted ? "listening" : "FAILED");
 }
 
 // Force a full repaint (after the PCD screen was cleared or the mode changed).
@@ -4121,12 +4115,11 @@ void vuTick() {
   }
 
   const bool active = vuScreenActive();
-  vuSetSocketOpen(active);
 
   // 1) Drain all pending packets; keep only the newest levels.
   if (vuUdpStarted) {
     while (vuUdp.parsePacket() > 0) {
-      uint8_t buf[8 + VU_MAX_BANDS];
+      uint8_t buf[8 + VU_MAX_CELLS];  // must hold "VS2" + n + 2 rows of bands
       const int n = vuUdp.read(buf, sizeof(buf));
       if (n >= 5 && buf[0] == 'V' && buf[1] == 'S' && (buf[2] == '1' || buf[2] == '2')) {
         // "VS1" + nbands + levels (mono) / "VS2" + nbands + L levels + R levels (stereo).
