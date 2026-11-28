@@ -28,7 +28,11 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_system.h"
+#include "esp_task_wdt.h"
 #endif
+
+// Loop watchdog timeout (seconds). See end of setup().
+#define LOOP_WDT_TIMEOUT_S 60
 
 // Debug logging can make WebUI feel sluggish (Serial can block).
 // Set to 1 only while diagnosing.
@@ -815,6 +819,10 @@ int32_t mcpEncoderCount = 0;
 // Cache pentru /systemInfo ca handler-ul sa nu faca I2C (evita blocarea web UI)
 static bool cachedTdaOk = false, cachedRtcOk = false, cachedMcpOk = false, cachedSi47Ok = false;
 static bool i2cAllDevicesPresent = false;
+// Touch controller health (see touchHealthSample()); not I2C but shown in the same banner.
+static bool touchMissing = false;
+static unsigned long touchImplausibleSinceMs = 0;
+static const unsigned long TOUCH_MISSING_AFTER_MS = 1500;
 #define STBY_I2C_MSG_Y 168  // between day/date (y~167) and IP bar (y=202)
 #define STBY_I2C_MSG_H 30
 static unsigned long lastSystemInfoCacheMs = 0;
@@ -2813,6 +2821,7 @@ static void drawStandbyI2cBanner(bool forceRedraw) {
   if (!cachedMcpOk) mask |= 2;
   if (!cachedRtcOk) mask |= 4;
   if (!cachedSi47Ok) mask |= 8;
+  if (touchMissing) mask |= 16;
   if (!forceRedraw && mask == prevMask) {
     return;
   }
@@ -2824,12 +2833,13 @@ static void drawStandbyI2cBanner(bool forceRedraw) {
   fmRadio.tft.setTextSize(1);
   fmRadio.tft.setTextColor(ST77XX_RED);
   fmRadio.tft.setCursor(5, STBY_I2C_MSG_Y + 2);
-  fmRadio.tft.print("Lipsa I2C:");
+  fmRadio.tft.print("Lipsa periferice:");
   fmRadio.tft.setCursor(5, STBY_I2C_MSG_Y + 13);
   if (!cachedTdaOk) fmRadio.tft.print("TDA7439 ");
   if (!cachedMcpOk) fmRadio.tft.print("MCP ");
   if (!cachedRtcOk) fmRadio.tft.print("RTC ");
   if (!cachedSi47Ok) fmRadio.tft.print("SI4703 ");
+  if (touchMissing) fmRadio.tft.print("TOUCH ");
 }
 
 void showtimestandBy() {
@@ -3029,16 +3039,58 @@ void showtimestandBy() {
 //------------------------------------
 // Touch Handling Function
 //------------------------------------
+// --- Touch failsafe -------------------------------------------------------------
+// With no XPT2046 on the bus (or a broken cable) MISO floats and the library reports a
+// permanent "touch" with saturated values (z = 4095, x/y = 0 or 8191). Without this
+// filter that produced phantom presses on Util / PCA every ~700 ms.
+static bool touchPointPlausible(const TS_Point &p) {
+  // Real panel readings stay well inside the 12-bit range; z of a finger press stays < ~3000.
+  return p.x > 50 && p.x < 4050 && p.y > 50 && p.y < 4050 && p.z < 4000;
+}
+
+// Feed one touch sample. Returns true only when the point may be used for hit tests.
+// Updates `touchMissing` (shown in the standby "Lipsa:" banner).
+static bool touchHealthSample(bool touchedNow, const TS_Point &p) {
+  if (!touchedNow || touchPointPlausible(p)) {
+    touchImplausibleSinceMs = 0;
+    if (touchMissing) {
+      touchMissing = false;
+      Serial.println("[TOUCH] controller OK");
+    }
+    return touchedNow;
+  }
+  const unsigned long now = millis();
+  if (touchImplausibleSinceMs == 0) {
+    touchImplausibleSinceMs = now | 1;  // never 0 while active
+  } else if (!touchMissing && now - touchImplausibleSinceMs >= TOUCH_MISSING_AFTER_MS) {
+    touchMissing = true;
+    Serial.println("[TOUCH] implausible readings — controller missing? touch input ignored");
+  }
+  return false;
+}
+
+// Standby has no checkTouch(); probe periodically so the banner reflects touch health.
+static void probeTouchHealth() {
+  TS_Point p;
+  const bool t = FMRadioController::instance->ts.touched();
+  if (t) p = FMRadioController::instance->ts.getPoint();
+  touchHealthSample(t, p);
+}
+
 void checkTouch() {
   static bool rpiTouchLatched = false;
   static bool seekTouchLatched = false;  // one seek per touch (blocking seek must not auto-repeat while held)
-  if (!FMRadioController::instance->ts.touched()) {
-    rpiTouchLatched = false;
-    seekTouchLatched = false;
-    return;
+  TS_Point p;
+  const bool touchedNow = FMRadioController::instance->ts.touched();
+  if (touchedNow) p = FMRadioController::instance->ts.getPoint();
+  if (!touchHealthSample(touchedNow, p)) {
+    if (!touchedNow) {
+      rpiTouchLatched = false;
+      seekTouchLatched = false;
+    }
+    return;  // not touched, or implausible reading (missing/broken controller)
   }
-  if (FMRadioController::instance->ts.touched()) {
-    TS_Point p = FMRadioController::instance->ts.getPoint();
+  {
     int mappedX, mappedY;
     FMRadioController::instance->mapTouch(p.x, p.y, mappedX, mappedY);
     // Hit-test coordinate (0,0 = top-left).
@@ -3997,6 +4049,25 @@ void setup() {
   }
 
   Serial.begin(115200);
+#if defined(ARDUINO_ARCH_ESP32)
+  {
+    // Why did we (re)boot? TASK_WDT => loop watchdog fired (something hung); BROWNOUT => power.
+    const esp_reset_reason_t rr = esp_reset_reason();
+    const char *rrName = "OTHER";
+    switch (rr) {
+      case ESP_RST_POWERON:  rrName = "POWERON"; break;
+      case ESP_RST_SW:       rrName = "SOFTWARE"; break;
+      case ESP_RST_PANIC:    rrName = "PANIC"; break;
+      case ESP_RST_INT_WDT:  rrName = "INT_WDT"; break;
+      case ESP_RST_TASK_WDT: rrName = "TASK_WDT"; break;
+      case ESP_RST_WDT:      rrName = "WDT"; break;
+      case ESP_RST_BROWNOUT: rrName = "BROWNOUT"; break;
+      case ESP_RST_EXT:      rrName = "EXTERNAL"; break;
+      default: break;
+    }
+    Serial.printf("\n[BOOT] Reset reason: %s (%d)\n", rrName, (int)rr);
+  }
+#endif
   delay(250);
   // Reset diagnostics (helps explain repeated "Starting setup..." loops)
 #if defined(ARDUINO_ARCH_ESP32)
@@ -4271,6 +4342,14 @@ void setup() {
 
   bootEnterStandbyAtEnd();
   Serial.println("[BOOT] Setup complete — GPIO33=HIGH always; standby = TDA mute + UI.");
+
+#if defined(ARDUINO_ARCH_ESP32)
+  // Failsafe: if loop() ever hangs (e.g. a peripheral that never answers), reboot instead
+  // of freezing forever. 60 s covers the longest legitimate block (RTC/NTP button: up to ~38 s).
+  esp_task_wdt_init(LOOP_WDT_TIMEOUT_S, true);
+  esp_task_wdt_add(NULL);  // NULL = current task (Arduino loopTask)
+  Serial.printf("[BOOT] Loop watchdog armed: %d s\n", LOOP_WDT_TIMEOUT_S);
+#endif
 }
 
 static void tickSourceTransitionsAndBridgeIo() {
@@ -4588,6 +4667,9 @@ static void tickDeferredAppliesAndActions() {
 }
 
 void loop() {
+#if defined(ARDUINO_ARCH_ESP32)
+  esp_task_wdt_reset();  // feed the loop watchdog (armed at the end of setup())
+#endif
   // #region agent log: H3 measure full loop spikes
   uint32_t loopT0 = micros();
   // #endregion
@@ -5184,6 +5266,7 @@ void loop() {
     unsigned long nowMs = millis();
     if (nowMs - lastStandbyI2cScan >= 2000UL) {
       refreshI2cPresence();
+      probeTouchHealth();
       lastStandbyI2cScan = nowMs;
     }
     if (nowMs - lastStandbyUpdate >= 500) {
