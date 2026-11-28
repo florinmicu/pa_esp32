@@ -875,6 +875,8 @@ static void pcBridgeTask(void *param) {
 // Spectrum analyser (same column, tap it to switch): one bar per band, laid out left to right
 // (bass -> treble), rising from the bottom like the VU bars.
 #define VU_MAX_BANDS       16                            // upper limit for what the PC may send
+#define VU_MAX_CELLS       (2 * VU_MAX_BANDS)            // stereo spectrum = 2 rows of bands
+#define VU_ROW_GAP         4                             // gap between the L and R rows
 #define VU_COL_GAP         6                             // gap between the two VU bars
 #define VU_BAND_GAP        1                             // gap between spectrum bands (they are narrow)
 
@@ -3985,20 +3987,22 @@ static WiFiUDP vuUdp;
 static bool vuUdpStarted = false;
 static uint8_t vuLevelIn[2] = { 0, 0 };           // VU: level per channel (0..255)
 static uint8_t vuPeakIn[2] = { 0, 0 };            // VU: peak per channel
-static uint8_t vuSpecIn[VU_MAX_BANDS] = { 0 };    // spectrum: level per band
+static uint8_t vuSpecIn[VU_MAX_CELLS] = { 0 };    // spectrum: band levels (L row, then R row)
 static int vuSpecBands = 0;                       // bands the PC sends (0 = none yet)
+static int vuSpecRows = 1;                        // 1 = mono spectrum, 2 = stereo (L row + R row)
 static unsigned long vuLastPacketMs = 0, vuLastSpecMs = 0;
-static int vuCells = 2;                           // bars currently drawn (2 = VU, N = spectrum bands)
-static int vuLit[VU_MAX_BANDS] = { 0 };           // segments lit per cell
-static int vuPeak[VU_MAX_BANDS] = { 0 };
-static float vuLevelF[VU_MAX_BANDS] = { 0 };      // bar length in segments (float, smooth gravity)
-static float vuFallV[VU_MAX_BANDS] = { 0 };
-static float vuPeakF[VU_MAX_BANDS] = { 0 };
-static float vuPeakV[VU_MAX_BANDS] = { 0 };
-static unsigned long vuPeakSinceMs[VU_MAX_BANDS] = { 0 };
+static int vuCells = 2;                           // bars currently drawn (VU: 2; spectrum: rows x bands)
+static int vuRows = 1;                            // 1 = VU (full height), 2 = stereo spectrum (L over R)
+static int vuLit[VU_MAX_CELLS] = { 0 };           // segments lit per cell
+static int vuPeak[VU_MAX_CELLS] = { 0 };
+static float vuLevelF[VU_MAX_CELLS] = { 0 };      // bar length in segments (float, smooth gravity)
+static float vuFallV[VU_MAX_CELLS] = { 0 };
+static float vuPeakF[VU_MAX_CELLS] = { 0 };
+static float vuPeakV[VU_MAX_CELLS] = { 0 };
+static unsigned long vuPeakSinceMs[VU_MAX_CELLS] = { 0 };
 static unsigned long vuLastPhysMs = 0;
-static int vuDrawnLit[VU_MAX_BANDS];              // what is on screen (-1 = repaint needed)
-static int vuDrawnPeak[VU_MAX_BANDS];
+static int vuDrawnLit[VU_MAX_CELLS];              // what is on screen (-1 = repaint needed)
+static int vuDrawnPeak[VU_MAX_CELLS];
 static bool vuWasActive = false;
 static unsigned long vuLastFrameMs = 0;
 static uint32_t vuPacketCount = 0;
@@ -4021,18 +4025,22 @@ static void vuSetSocketOpen(bool open) {
 
 // Force a full repaint (after the PCD screen was cleared or the mode changed).
 void vuInvalidate() {
-  for (int i = 0; i < VU_MAX_BANDS; i++) { vuDrawnLit[i] = -1; vuDrawnPeak[i] = -1; }
+  for (int i = 0; i < VU_MAX_CELLS; i++) { vuDrawnLit[i] = -1; vuDrawnPeak[i] = -1; }
 }
 
 #define VU_AREA_W (VU_X1 - VU_X0 + 1)
 #define VU_AREA_H (VU_Y1 - VU_Y0 + 1)
 
-static inline int vuSegCount() { return VU_SEGMENTS; }
-
-// Bars always rise from the bottom; cells are laid out left to right
-// (VU: left/right channel. Spectrum: bass on the left, treble on the right).
-static inline int vuCellGap() { return vuCells <= 2 ? VU_COL_GAP : VU_BAND_GAP; }
-static inline int vuCellW() { return (VU_AREA_W - (vuCells - 1) * vuCellGap()) / vuCells; }
+// Bars always rise from the bottom of their row; cells are laid out left to right
+// (VU: left/right channel. Spectrum: bass on the left, treble on the right, L row over R row).
+static inline int vuBandsPerRow() { return vuCells / vuRows; }
+static inline int vuRowH() { return VU_AREA_H / vuRows; }
+static inline int vuSegCount() { return (vuRowH() - (vuRows > 1 ? VU_ROW_GAP : 0)) / VU_SEG_PITCH; }
+static inline int vuCellGap() { return vuBandsPerRow() <= 2 ? VU_COL_GAP : VU_BAND_GAP; }
+static inline int vuCellW() {
+  const int n = vuBandsPerRow();
+  return (VU_AREA_W - (n - 1) * vuCellGap()) / n;
+}
 
 static inline uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
   return (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
@@ -4058,9 +4066,12 @@ static uint16_t vuSegColor(int i, bool lit) {
 
 // Draw segment `i` of cell `c`. state: 0 = off, 1 = lit, 2 = peak marker (white line).
 static void vuDrawSeg(int c, int i, int state) {
+  const int n = vuBandsPerRow();
+  const int row = c / n, band = c % n;
   const int w = vuCellW();
-  const int x = VU_X0 + c * (w + vuCellGap());
-  const int y = VU_Y1 - i * VU_SEG_PITCH + 1;
+  const int x = VU_X0 + band * (w + vuCellGap());
+  const int baseY = VU_Y0 + (row + 1) * vuRowH() - 1;  // bottom of this row
+  const int y = baseY - i * VU_SEG_PITCH + 1;
   const int h = VU_SEG_PITCH - 1;
   if (state == 2) {
     fmRadio.tft.fillRect(x, y, w, VU_PEAK_LINE_H, VU_PEAK_COLOR);
@@ -4079,7 +4090,7 @@ static void vuClearArea() {
 }
 
 static void vuResetMotion() {
-  for (int i = 0; i < VU_MAX_BANDS; i++) {
+  for (int i = 0; i < VU_MAX_CELLS; i++) {
     vuLevelF[i] = vuPeakF[i] = vuFallV[i] = vuPeakV[i] = 0.0f;
     vuLit[i] = vuPeak[i] = 0;
   }
@@ -4117,14 +4128,16 @@ void vuTick() {
     while (vuUdp.parsePacket() > 0) {
       uint8_t buf[8 + VU_MAX_BANDS];
       const int n = vuUdp.read(buf, sizeof(buf));
-      if (n >= 5 && buf[0] == 'V' && buf[1] == 'S' && buf[2] == '1') {
-        // Spectrum: "VS1" + nbands + one level per band.
+      if (n >= 5 && buf[0] == 'V' && buf[1] == 'S' && (buf[2] == '1' || buf[2] == '2')) {
+        // "VS1" + nbands + levels (mono) / "VS2" + nbands + L levels + R levels (stereo).
+        const int rows = (buf[2] == '2') ? 2 : 1;
         int nb = buf[3];
         if (nb > VU_MAX_BANDS) nb = VU_MAX_BANDS;
-        if (nb > n - 4) nb = n - 4;
+        if (nb * rows > n - 4) nb = (n - 4) / rows;
         if (nb > 0) {
-          for (int i = 0; i < nb; i++) vuSpecIn[i] = buf[4 + i];
+          for (int i = 0; i < nb * rows; i++) vuSpecIn[i] = buf[4 + i];
           vuSpecBands = nb;
+          vuSpecRows = rows;
           vuLastSpecMs = millis();
           vuPacketCount++;
           vuDiagPackets++;
@@ -4158,9 +4171,11 @@ void vuTick() {
 
   // Spectrum needs packets from the PC; fall back to the VU bars when none arrive.
   const bool specOk = vuSpectrumMode && vuSpecBands > 0 && (now - vuLastSpecMs) <= VU_TIMEOUT_MS;
-  const int cells = specOk ? vuSpecBands : 2;
-  if (cells != vuCells) {   // VU (2 bars) <-> spectrum (one bar per band)
+  const int rows = specOk ? vuSpecRows : 1;
+  const int cells = specOk ? (vuSpecBands * vuSpecRows) : 2;
+  if (cells != vuCells || rows != vuRows) {   // VU (2 bars) <-> spectrum (bands, 1 or 2 rows)
     vuCells = cells;
+    vuRows = rows;
     vuClearArea();
     vuResetMotion();
     vuInvalidate();

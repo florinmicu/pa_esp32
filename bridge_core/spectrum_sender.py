@@ -4,7 +4,7 @@ Spectrum analyser sender: PC output audio -> band levels -> ESP32 over UDP.
 Captures the Windows default playback device via WASAPI loopback (PyAudioWPatch), runs an FFT
 (numpy) and sends one byte per band. The ESP only draws the bars.
 
-Packet: b"VS1" + nbands + level[0..nbands-1], each 0..255 (0 = silence, 255 = top of the display).
+Packet: b"VS2" + nbands + L levels + R levels, each 0..255 (0 = silence, 255 = top of the display).
 Purely decorative, like the VU: levels are scaled relative to the track's own recent loudness so
 every kind of music fills the display.
 
@@ -60,7 +60,7 @@ def _run(host: str, port: int, fps: float, verbose: bool) -> None:
     ring = None
     masks = None
     win = np.hanning(FFT_N).astype(np.float32)
-    smooth = np.zeros(N_BANDS, dtype=np.float32)
+    smooth = np.zeros((2, N_BANDS), dtype=np.float32)
     ref_db = None
     last_signal = 0.0
     last_open = 0.0
@@ -90,24 +90,26 @@ def _run(host: str, port: int, fps: float, verbose: bool) -> None:
                 chunk = FFT_N * decim // 4  # ~1/4 window per read => overlapping frames
                 stream = audio.open(format=pa.paInt16, channels=chans, rate=rate, input=True,
                                     input_device_index=dev["index"], frames_per_buffer=chunk)
-                ring = np.zeros(FFT_N, dtype=np.float32)
+                ring = np.zeros((2, FFT_N), dtype=np.float32)
                 freqs = np.fft.rfftfreq(FFT_N, 1.0 / eff_rate)
                 masks = [_band_bins(freqs, BAND_EDGES[i], BAND_EDGES[i + 1]) for i in range(N_BANDS)]
                 last_open = t0
                 if verbose:
                     print(f"[SPEC] {dev_name} {rate} Hz /{decim} -> {eff_rate:.0f} Hz, {N_BANDS} benzi", flush=True)
 
-            # --- capture one chunk, mono-mix, decimate into the ring buffer ---
+            # --- capture one chunk, keep L and R apart, decimate into the ring buffers ---
             raw = np.frombuffer(stream.read(chunk, exception_on_overflow=False), dtype=np.int16)
             if raw.size == 0:
                 continue
-            mono = raw.reshape(-1, chans).mean(axis=1).astype(np.float32) / 32768.0
-            if decim > 1:  # average groups of `decim` samples (crude but adequate anti-aliasing)
-                usable = (mono.size // decim) * decim
-                mono = mono[:usable].reshape(-1, decim).mean(axis=1)
-            n = min(mono.size, FFT_N)
-            ring = np.roll(ring, -n)
-            ring[-n:] = mono[-n:]
+            frames = raw.reshape(-1, chans).astype(np.float32) / 32768.0
+            for idx in (0, 1):
+                d = frames[:, idx] if chans > idx else frames[:, 0]
+                if decim > 1:  # average groups of `decim` samples (crude but adequate anti-aliasing)
+                    usable = (d.size // decim) * decim
+                    d = d[:usable].reshape(-1, decim).mean(axis=1)
+                n = min(d.size, FFT_N)
+                ring[idx] = np.roll(ring[idx], -n)
+                ring[idx, -n:] = d[-n:]
 
             rms = float(np.sqrt(np.mean(ring * ring)))
             if rms > SILENCE_RMS:
@@ -116,14 +118,14 @@ def _run(host: str, port: int, fps: float, verbose: bool) -> None:
                 continue  # silence: stop sending, the ESP bars fall on their own
 
             # --- spectrum -> bands in dB ---
-            mag = np.abs(np.fft.rfft(ring * win))
-            vals = np.empty(N_BANDS, dtype=np.float32)
-            for i, m in enumerate(masks):
-                v = float(mag[m].mean()) if m.any() else 0.0
-                vals[i] = v
-            db = 20.0 * np.log10(np.maximum(vals, 1e-9) / (FFT_N / 4.0))
-            db += np.arange(N_BANDS, dtype=np.float32) * TILT_DB_PER_BAND  # lift the treble
+            db = np.empty((2, N_BANDS), dtype=np.float32)
+            tilt = np.arange(N_BANDS, dtype=np.float32) * TILT_DB_PER_BAND  # lift the treble
+            for idx in (0, 1):
+                mag = np.abs(np.fft.rfft(ring[idx] * win))
+                vals = np.array([float(mag[m].mean()) if m.any() else 0.0 for m in masks], dtype=np.float32)
+                db[idx] = 20.0 * np.log10(np.maximum(vals, 1e-9) / (FFT_N / 4.0)) + tilt
 
+            # One shared reference for both channels, so a left/right imbalance stays visible.
             cur_ref = float(db.max())
             k = 1.0 - math.exp(-period / REF_TAU_S)
             ref_db = cur_ref if ref_db is None else ref_db + k * (cur_ref - ref_db)
@@ -133,8 +135,8 @@ def _run(host: str, port: int, fps: float, verbose: bool) -> None:
             pos = np.clip((db - (top - SPAN_DB)) / SPAN_DB, 0.0, 1.0)
             # fast up, the ESP's gravity handles the way down
             smooth = np.maximum(pos, smooth + ATTACK * (pos - smooth))
-            payload = bytes(int(round(v * 255)) for v in np.clip(smooth, 0.0, 1.0))
-            sock.sendto(b"VS1" + bytes((N_BANDS,)) + payload, addr)
+            payload = bytes(int(round(v * 255)) for v in np.clip(smooth, 0.0, 1.0).reshape(-1))
+            sock.sendto(b"VS2" + bytes((N_BANDS,)) + payload, addr)
 
         except Exception as e:  # noqa: BLE001 — device switched / stream died: reopen and carry on
             if verbose:
