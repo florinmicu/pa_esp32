@@ -3,42 +3,69 @@
 Stadiul proiectului, ce urmează și întrebările deschise. Se actualizează la fiecare etapă.
 
 ## Hardware
-- ESP32-WROOM (board în Arduino: „ESP32 Dev Module”, core esp32 **2.0.17**, nu se actualizează)
+- ESP32-WROOM (board în Arduino: „ESP32 Dev Module”, core esp32 **2.0.17**, nu se actualizează), pe COM7 la PC
 - Display ST7789 320×240 (Adafruit_ST7789, rotation 1) + touch XPT2046
 - TDA7439 (audio), SI4703 (FM + RDS), MCP23017 (butoane + encoder), DS3231 (RTC), receptor IR, Web UI + OTA
 
+## Rețea și legături
+| Ce | Unde |
+|---|---|
+| ESP (stația) | 192.168.7.213 (rezervare DHCP), `http://flo-amp.local` |
+| PC (foobar) | **192.168.7.77**, rezervare DHCP pe MAC `04:92:26:D2:B0:5A` (adaptorul `vEthernet (New Virtual Switch)`, switch Hyper-V External) |
+| Moode (Pi 4B) | 192.168.7.226, `moode.local`. Legat de ESP **prin UART** (ESP RX=25, TX=27, 115200), nu prin rețea |
+
+**Lanțul foobar:** ESP → `GET http://192.168.7.77:8765/state` → `windows_foobar_bridge.py` → Beefweb (plugin foobar, port 8880).
+- Bridge-ul pornește din task-ul Windows **`foobar_bridge`**: la logare, `pythonw.exe`, din acest folder.
+- Răspunsul are forma `STAT|stare|titlu|artist|extra`; comenzile sunt `/cmd?c=PREV|PLAYPAUSE|NEXT`.
+- ESP-ul **nu face polling în standby**. IP-ul PC-ului e scris în cod (`PC_BRIDGE_HOST`).
+
 ## Git
-- `main` = codul original, neatins
+- Repo: acest folder, remote `origin` = GitHub `florinmicu/pa_esp32` (**fără push** până nu se decide)
+- `main` = istoricul vechi, neatins
 - `fix/etapa1-touch-display` = branch-ul de lucru
 
 | Commit | Ce conține |
 |---|---|
-| `be80aba` | Codul original |
-| `5b1c385` | Etapa 1: sursa se alege doar din bara de sus, seek un pas/atingere, IP centrat în Util, fără overflow la ceas când lipsește RTC, scos `TFT_eSPI` |
-| `d28681b` | Bara de surse unificată (`drawSourceBar()`), folosită și în Util |
+| `8b9b9ff` | Starea de lucru din iunie 2026 (era necomisă) |
+| `7fee87c` | Etapa 1: sursa doar din bara de sus, seek un pas/atingere, IP centrat în Util, fără overflow la ceas fără RTC, scos `TFT_eSPI` |
+| `8f745eb` | Bara de surse unificată (`drawSourceBar()`), folosită și în Util |
+| `e60d4b7` | Failsafe periferice lipsă: filtru touch + banner TOUCH, watchdog loop 60 s, motivul de reset la boot |
+| `17e8ad5` | Sketch redenumit `control_statie.ino` (și folderul `control_statie`) |
+| `7c5bd58` | Standby/Util: iconița de transport nu mai șterge ziua/data și butoanele „−” |
+
+Backup firmware de dinainte de modificări: `backup-firmware/flash_full_4MB_20261128_0822.bin` (exclus din Git, conține parola WiFi din NVS).
+Restaurare: `esptool --chip esp32 --port COM7 write_flash 0x0 <fisier.bin>`
 
 ## Stadiu (28.11.2026)
-- Etapa 1 compilează curat (87% flash), **netestată pe placă**.
+- Ultima versiune (`7c5bd58`) e **pe placă** și bootează curat, cu TDA7439 și SI4703 nelegate.
+- ✅ ESP-ul vede foobar (titlu, stare play).
 
 ### De testat pe placă
+- [ ] Standby: ziua („Sambata”) și data apar întregi
+- [ ] Butoanele de transport (Prev / Play-Pause / Next) controlează foobar pe PCD
 - [ ] În Util, schimbarea sursei din Web UI / IR (tasta 0x1F): sus rămân 5 butoane, sublinierea e corectă (și pe PCD)
-- [ ] În Util, butoanele „−” nu mai schimbă sursa
+- [ ] În Util, butoanele „−” nu mai schimbă sursa și nu dispar
 - [ ] Pe ecranul principal, atingerea barei de volum nu mai schimbă sursa
-- [ ] Seek ținut apăsat face un singur pas
+- [ ] Seek ținut apăsat face un singur pas (cu modul radio legat)
 - [ ] Fără RTC: ceasul arată `--:--:--`, fără blocări
 
 ## Etape următoare
 - **Etapa 2:** ecran de calibrare touch în Util (2 cruci, salvat în NVS, detectează automat axele inversate) + mod debug care desenează o cruce unde atingi
-- **Etapa 3:** o singură funcție `selectSource()` (logica e copiată în ~8 locuri), `secrets.h` pentru WiFi (parola e acum în cod), constante de layout în `layout.h`, sketch împărțit în tab-uri, zero warning-uri
+- **Etapa 3:** o singură funcție `selectSource()` (logica e copiată în ~8 locuri), `secrets.h` pentru WiFi (parola e acum în cod), IP-ul PC-ului configurabil din Web UI (NVS), constante de layout în `layout.h`, sketch împărțit în tab-uri, zero warning-uri. Există și documentele `REFACTOR_*.md` cu arhitectura țintă.
 - **Etapa 4:** scos `delay()` blocante (IR, `eqButtonPressed`), flash mai mic (HTML Web UI comprimat)
 
 ## Întrebări deschise
 - **Touch inversat cu 180° pe unele ecrane (același display):** nu apare în codul actual, toate ecranele folosesc `mapTouch()`. S-a reparat bara veche cu 4 butoane din Util. De verificat cu crucea de debug din Etapa 2.
-- **GPIO12 (receptor IR) e pin de strapping:** risc ca placa să nu booteze. Placa a avut probleme la pornire? Soluția e hardware (alt pin sau eFuse), decizia e a ta.
+- **GPIO12 (receptor IR) e pin de strapping:** risc ca placa să nu booteze. Placa a avut probleme la pornire? Soluția e hardware (alt pin sau eFuse).
+- **Push pe GitHub** și ce facem cu `main` (merge al branch-ului de lucru).
+- Folderul-copie vechi `Documents\Claude\Control statie dec 2026` nu mai e folosit și poate fi șters.
 
-## Compilare din linia de comandă
-Arduino cere ca folderul să aibă același nume ca `.ino`, iar compilatorul nu acceptă căi lungi. De aceea se compilează o copie:
+## Compilare și încărcare din linia de comandă
+Compilatorul ESP32 nu acceptă căi lungi sau cu spații, de aceea se compilează o copie cu cale scurtă:
 ```powershell
-Copy-Item "control_statie_v41_*.ino" "$env:LOCALAPPDATA\Temp\csb\cs\cs.ino" -Force
+New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\Temp\csb\cs" | Out-Null
+Copy-Item "control_statie.ino" "$env:LOCALAPPDATA\Temp\csb\cs\cs.ino" -Force
 & "$env:LOCALAPPDATA\Programs\arduino-cli\arduino-cli.exe" compile --fqbn esp32:esp32:esp32 --warnings all --build-path "$env:LOCALAPPDATA\Temp\csb\out" "$env:LOCALAPPDATA\Temp\csb\cs"
+& "$env:LOCALAPPDATA\Programs\arduino-cli\arduino-cli.exe" upload -p COM7 --fqbn esp32:esp32:esp32 --input-dir "$env:LOCALAPPDATA\Temp\csb\out"
 ```
+Din Arduino IDE: deschizi direct `control_statie.ino`, placa „ESP32 Dev Module”.
