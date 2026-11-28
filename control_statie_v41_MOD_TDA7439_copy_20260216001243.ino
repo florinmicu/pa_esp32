@@ -56,6 +56,11 @@
 // Web UI server/task enable.
 #define ENABLE_WEBUI 1
 
+// WiFi / mDNS / OTA / NTP-over-WiFi. Set to 0 only for temporary RF-isolation test.
+#ifndef ENABLE_WIFI
+#define ENABLE_WIFI 1
+#endif
+
 // PC-only mode: disable all Raspberry/Moode UART bridge work.
 // Useful when diagnosing sluggish WebUI / foobar bridge issues.
 #ifndef PC_ONLY_FOOBAR
@@ -71,7 +76,14 @@ void checkTouch();
 void testTDA7439Comms();
 bool reinitSI4703();
 bool resetSI4703Hardware();
+void initI2CBus();
 void i2cBusRecover();
+static void bootEnterStandbyAtEnd();
+void refreshI2cPresence();
+bool tryExitStandby();
+void enterStandby(bool bootEntry = false);
+void exitStandby();
+void showtimestandBy();
 bool syncRTCWithNTP();
 bool syncRTCWithNTPRetries();
 void maintainWiFiConnection();
@@ -84,6 +96,7 @@ static void setRpiUartEnabled(bool enabled);
 void updateRpiTitleTicker(bool forceRedraw);
 void updateRpiTransportPlayIcon(bool forceRedraw);
 void updateRpiPlayIndicator(bool forceRedraw);
+void updatePcPlayIndicator(bool forceRedraw);
 bool sendPcCommand(const char *cmd);
 void pollPcBridge();
 void processPcStatLine(const char *line);
@@ -94,15 +107,14 @@ extern bool standbyState;
 extern bool rpiBridgeArmed;
 
 // Standby control pins
-#define POWER_INDICATOR_PIN 33  // OUTPUT: HIGH la boot — nu se mai comută la standby (fără relay pe GPIO33)
+#define POWER_INDICATOR_PIN 33  // OUTPUT: always HIGH — audio PSU enable (standby = TDA mute only, never cuts rail)
 #define STANDBY_CTRL_PIN 32     // GPIO button to toggle standby
 #define RADIO_LED_PIN 17        // OUTPUT: HIGH = FM radio active, LOW = radio off
 #define STANDBY_DEBOUNCE_MS 50  // Debounce interval (ms)
 #define RPI_SERIAL_RX_PIN 25    // ESP32 RX <- Raspberry TX
 #define RPI_SERIAL_TX_PIN 27    // ESP32 TX -> Raspberry RX
 #define RPI_SERIAL_BAUD 115200
-// Touch compensation for RPI control row (positive=to right, negative=to left)
-#define RPI_TOUCH_X_OFFSET -72
+// Transport touch uses mappedX directly (same coords as top source bar). Do not apply X offset.
 
 // Windows / foobar2000 bridge (LAN).
 // Expected to be a small HTTP server running on the PC.
@@ -476,7 +488,9 @@ static TaskHandle_t webServerTaskHandle = nullptr;
 static void webServerTask(void *param) {
   for (;;) {
     uint32_t t0 = micros();
+#if ENABLE_WIFI
     ArduinoOTA.handle();
+#endif
     server.handleClient();
     uint32_t dt = micros() - t0;
     webTaskLastUs = dt;
@@ -584,11 +598,10 @@ static void pcBridgeTask(void *param) {
       vTaskDelay(500 / portTICK_PERIOD_MS);
       continue;
     }
-    // Only poll when PCA/PCD is active and not in standby.
+    // Poll foobar on every active source (PCD green dot + metadata when on PCA/PCD).
     // NOTE: `utilMode` is a touchscreen-only mode; it shouldn't disable foobar polling,
     // otherwise WebUI can get stuck showing Offline with transport disabled.
-    const int src = pcUiSource;
-    const bool active = (!standbyState) && (src == 4 || src == 5);
+    const bool active = (!standbyState) && (WiFi.status() == WL_CONNECTED);
     if (!active || WiFi.status() != WL_CONNECTED) {
       vTaskDelay(200 / portTICK_PERIOD_MS);
       continue;
@@ -700,7 +713,7 @@ static void pcBridgeTask(void *param) {
 #define SCREEN_WIDTH 320
 #define SCREEN_HEIGHT 240
 
-// Transport row (RPI/PC): draw rects MUST match touch — tx = mappedX + RPI_TOUCH_X_OFFSET.
+// Transport row (RPI/PCD): draw rects and touch hitboxes use the same mappedX as the top source bar.
 #define TRANSPORT_ROW_Y     149
 #define TRANSPORT_ROW_H     45
 #define TRANSPORT_BTN_W     70
@@ -708,11 +721,9 @@ static void pcBridgeTask(void *param) {
 #define TRANSPORT_BTN0_X    0
 #define TRANSPORT_BTN1_X    (TRANSPORT_BTN0_X + TRANSPORT_BTN_W + TRANSPORT_BTN_GAP)
 #define TRANSPORT_BTN2_X    (TRANSPORT_BTN1_X + TRANSPORT_BTN_W + TRANSPORT_BTN_GAP)
-/* PCA/PCD: aceeași linie ca transportul, aceeași lățime ca Prev/Play/Next, lipit de marginea
-   dreaptă a display-ului (orizontal în dreptul butonului TUN din rândul de sus). */
-#define TRANSPORT_TX_MAX0   71
-#define TRANSPORT_TX_MAX1   143
-#define TRANSPORT_TX_MAX2   214
+#define TRANSPORT_BTN0_X_MAX (TRANSPORT_BTN0_X + TRANSPORT_BTN_W)
+#define TRANSPORT_BTN1_X_MAX (TRANSPORT_BTN1_X + TRANSPORT_BTN_W)
+#define TRANSPORT_BTN2_X_MAX (TRANSPORT_BTN2_X + TRANSPORT_BTN_W)
 
 #define CUSTOM_GREY 0x7BEF
 #define CUSTOM_LIGHTGREY 0xC618
@@ -738,6 +749,23 @@ constexpr unsigned long AUTO_MODE_SWITCH_DELAY = 10000;
 #define SETUP_BUTTON_Y_MIN 200
 #define SETUP_BUTTON_WIDTH 60
 #define SETUP_BUTTON_HEIGHT 40
+
+// Bottom volume bar + left-side mode triangles (must match updateVolumeDisplay / updateModeDisplay).
+#define VOL_BAR_Y           200
+#define VOL_BAR_H           40
+#define VOL_BAR_MAX_WIDTH   (SCREEN_WIDTH - SETUP_BUTTON_WIDTH)
+#define VOL_TRI_LEFT_X      0
+#define VOL_TRI_APEX_X      20
+#define VOL_TRI_Y_TOP       (VOL_BAR_Y + 6)
+#define VOL_TRI_Y_MID       (VOL_BAR_Y + (VOL_BAR_H / 2))
+#define VOL_TRI_Y_BOT       (VOL_BAR_Y + VOL_BAR_H - 6)
+#define FREQ_TRI_LEFT_X     0
+#define FREQ_TRI_APEX_X     20
+#define FREQ_TRI_Y_TOP      160
+#define FREQ_TRI_Y_MID      175
+#define FREQ_TRI_Y_BOT      190
+// Narrow wipe for TUN freq marker only — transport PREV icons start at x=20 (RPI/PCD).
+#define FREQ_IND_CLEAR_W    (FREQ_TRI_APEX_X - 2)
 // UTIL EQ screen: must match FMRadioController::drawsetScreen() plus/minus rects.
 #define UTIL_EQ_PLUS_Y_MIN   88
 #define UTIL_EQ_PLUS_Y_MAX   127
@@ -759,6 +787,7 @@ static uint32_t standbyStartMs;
 
 // near the top, with your other globals:
 bool standbyState = false;            // false = active, true = standby
+static unsigned long bootUiReadyMs = 0; // ignore accidental standby GPIO right after boot
 static bool lastStandbyState = HIGH;  // for buttonPressed()
 static unsigned long lastStandbyPressTime = 0;
 
@@ -783,14 +812,17 @@ uint8_t mcpI2cAddr = 0;  // 0 = not found, else 0x20..0x27
 int32_t mcpEncoderCount = 0;
 // Cache pentru /systemInfo ca handler-ul sa nu faca I2C (evita blocarea web UI)
 static bool cachedTdaOk = false, cachedRtcOk = false, cachedMcpOk = false, cachedSi47Ok = false;
+static bool i2cAllDevicesPresent = false;
+#define STBY_I2C_MSG_Y 168  // between day/date (y~167) and IP bar (y=202)
+#define STBY_I2C_MSG_H 30
 static unsigned long lastSystemInfoCacheMs = 0;
 static uint8_t mcpLastEncA = 1, mcpLastEncB = 1;  // pull-up = released
 static unsigned long lastMcpPresetPress[6] = { 0 };
 static int lastMcpPresetIndex = -1;
 static bool mcpPresetWasActive = false;
 
-// Add at the top with other globals:
-bool tda7439Active = true;
+// Set in setup() from I2C probe; when false, skip all tda7439.* writes (chip unpowered).
+bool tda7439Present = false;
 
 // Add IR volume repeat state variables near the top with other globals:
 static unsigned long irVolumePressTime = 0;
@@ -833,6 +865,14 @@ static char lastRpiCmdTxBuf[16] = "";
 static unsigned long rpiForceGetAtMs = 0;
 static unsigned long lastRpiBlinkMs = 0;
 static bool rpiBlinkOn = false;
+static unsigned long lastPcBlinkMs = 0;
+static bool pcBlinkOn = false;
+
+// Top-bar play dots (5×64px buttons: PCA, PCD, RPI, BT, TUN).
+#define RPI_PLAY_DOT_X  182  // Moode — on RPI button
+#define PCD_PLAY_DOT_X  (RPI_PLAY_DOT_X - 64)  // Foobar — on PCD button, 64px left of Moode dot
+#define PLAY_DOT_Y      13
+#define PLAY_DOT_R      6
 
 // PC (foobar) metadata via windows_foobar_bridge.py (/state -> STAT|... line)
 static char pcStateBuf[16] = "unknown";
@@ -1262,30 +1302,22 @@ public:
     tft.setRotation(1);
     tft.fillScreen(ST77XX_BLACK);
     tft.invertDisplay(false);
-    drawInitialScreen();
   }
 
-  void initRadio() {
-    Serial.println("[I2C] Starting radio initialization...");
+  bool initRadio() {
+    Serial.println("[SI4703] Starting radio init...");
     
-    // First check if I2C bus is working
-    Wire.begin();
     Wire.beginTransmission(SI4703_ADDR);
     byte error = Wire.endTransmission();
-    
     if (error != 0) {
-      Serial.print("[I2C] Error during I2C initialization: ");
-      Serial.println(error);
-      Serial.println("[I2C] Please check:");
-      Serial.println("1. SDA and SCL connections");
-      Serial.println("2. Power supply to SI4703");
-      Serial.println("3. I2C address (should be 0x10)");
+      Serial.print("[SI4703] Not on I2C (err ");
+      Serial.print(error);
+      Serial.println(") — skip");
       si4703Powered = false;
-      return;
+      return false;
     }
     
-    Serial.println("[I2C] I2C bus OK, initializing radio...");
-    
+    Serial.println("[SI4703] I2C OK, calling radio.setup...");
     radio.setup(RADIO_SDAPIN, RADIO_SCLPIN);
     radio.setup(RADIO_FMSPACING, RADIO_FMSPACING_100);
     radio.setup(RADIO_DEEMPHASIS, RADIO_DEEMPHASIS_50);
@@ -1299,16 +1331,17 @@ public:
       Serial.print("[I2C] Error after radio initialization: ");
       Serial.println(error);
       si4703Powered = false;
-      return;
+      return false;
     }
     
-    Serial.println("[I2C] Radio initialized successfully");
+    Serial.println("[SI4703] Radio library OK");
     radio.setBandFrequency(RADIO_BAND, DEFAULT_FREQ);
     radio.setMono(false);
     radio.setMute(false);
     radio.setVolume(DEFAULT_VOLUME);
     radio.setup(RADIO_RESETPIN, RESET_PIN);
     si4703Powered = true;
+    return true;
   }
 
   void initButtons() {
@@ -1339,6 +1372,7 @@ public:
     updateMainContent();
     updateVolumeDisplay();
     updateRpiPlayIndicator(true);
+    updatePcPlayIndicator(true);
   }
 
   void drawSetupButton() {
@@ -1480,18 +1514,12 @@ public:
       }
     } else if (sursa == 3) {
       tft.fillRect(0, 60, 320, 140, ST77XX_BLACK);
-      // Transport row: 3×70px + reserved slot (touch uses tx<=71/143/214 + offset for first three).
+      // Transport row: 3×70px (touch hitboxes = TRANSPORT_BTN*_X .. *_X_MAX on mappedX).
       tft.fillRect(TRANSPORT_BTN0_X, TRANSPORT_ROW_Y, TRANSPORT_BTN_W, TRANSPORT_ROW_H, CUSTOM_DARKGREEN);
       tft.fillRect(TRANSPORT_BTN1_X, TRANSPORT_ROW_Y, TRANSPORT_BTN_W, TRANSPORT_ROW_H, ST77XX_ORANGE);
       tft.fillRect(TRANSPORT_BTN2_X, TRANSPORT_ROW_Y, TRANSPORT_BTN_W, TRANSPORT_ROW_H, CUSTOM_DARKGREEN);
-      tft.setTextColor(ST77XX_WHITE);
-      // PREV: two filled left-pointing triangles
-      tft.fillTriangle(20, 171, 34, 161, 34, 181, ST77XX_WHITE);
-      tft.fillTriangle(38, 171, 52, 161, 52, 181, ST77XX_WHITE);
+      redrawTransportPrevNextIcons();
       updateRpiTransportPlayIcon(true);
-      // NEXT: two filled right-pointing triangles
-      tft.fillTriangle(166, 161, 166, 181, 180, 171, ST77XX_WHITE);
-      tft.fillTriangle(184, 161, 184, 181, 198, 171, ST77XX_WHITE);
       {
         // RPI source: show RPi metadata
         tft.setTextSize(1);
@@ -1547,14 +1575,8 @@ public:
       tft.fillRect(TRANSPORT_BTN0_X, TRANSPORT_ROW_Y, TRANSPORT_BTN_W, TRANSPORT_ROW_H, CUSTOM_DARKGREEN);
       tft.fillRect(TRANSPORT_BTN1_X, TRANSPORT_ROW_Y, TRANSPORT_BTN_W, TRANSPORT_ROW_H, ST77XX_ORANGE);
       tft.fillRect(TRANSPORT_BTN2_X, TRANSPORT_ROW_Y, TRANSPORT_BTN_W, TRANSPORT_ROW_H, CUSTOM_DARKGREEN);
-      tft.setTextColor(ST77XX_WHITE);
-      // PREV
-      tft.fillTriangle(20, 171, 34, 161, 34, 181, ST77XX_WHITE);
-      tft.fillTriangle(38, 171, 52, 161, 52, 181, ST77XX_WHITE);
+      redrawTransportPrevNextIcons();
       updateRpiTransportPlayIcon(true);
-      // NEXT
-      tft.fillTriangle(166, 161, 166, 181, 180, 171, ST77XX_WHITE);
-      tft.fillTriangle(184, 161, 184, 181, 198, 171, ST77XX_WHITE);
       updatePcNowPlayingUi(true);
     } else {
       tft.setTextColor(ST77XX_WHITE);
@@ -1579,28 +1601,53 @@ public:
     tft.print("DN");
   }
 
+  void drawVolumeBarTriangle(uint16_t color) {
+    tft.fillTriangle(VOL_TRI_LEFT_X, VOL_TRI_Y_BOT, VOL_TRI_APEX_X, VOL_TRI_Y_MID,
+                     VOL_TRI_LEFT_X, VOL_TRI_Y_TOP, color);
+  }
+
+  // TUN only: erase freq marker on the left edge without touching transport PREV (x>=20).
+  void clearFrequencyBarTriangle() {
+    tft.fillRect(FREQ_TRI_LEFT_X, FREQ_TRI_Y_TOP, FREQ_IND_CLEAR_W,
+                 FREQ_TRI_Y_BOT - FREQ_TRI_Y_TOP + 1, ST77XX_BLACK);
+  }
+
+  void redrawTransportPrevNextIcons() {
+    if (sursa != 3 && sursa != 5) return;
+    tft.setTextColor(ST77XX_WHITE);
+    tft.fillTriangle(20, 171, 34, 161, 34, 181, ST77XX_WHITE);
+    tft.fillTriangle(38, 171, 52, 161, 52, 181, ST77XX_WHITE);
+    tft.fillTriangle(166, 161, 166, 181, 180, 171, ST77XX_WHITE);
+    tft.fillTriangle(184, 161, 184, 181, 198, 171, ST77XX_WHITE);
+  }
+
   void updateVolumeDisplay() {
     if (utilMode) return;
-    int barWidth = map(currentVolume, MIN_VOLUME, MAX_VOLUME, 0, SCREEN_WIDTH - 60);
-    tft.fillRect(barWidth, 200, SCREEN_WIDTH - barWidth - 60, 40, CUSTOM_GREY);
-    tft.fillRect(0, 200, barWidth, 40, (isMuted ? ST77XX_RED : ST77XX_BLUE));
-    if (!isMuted)
-      updateModeDisplay();
+    int barWidth = map(currentVolume, MIN_VOLUME, MAX_VOLUME, 0, VOL_BAR_MAX_WIDTH);
+    tft.fillRect(barWidth, VOL_BAR_Y, SCREEN_WIDTH - barWidth - SETUP_BUTTON_WIDTH, VOL_BAR_H, CUSTOM_GREY);
+    tft.fillRect(0, VOL_BAR_Y, barWidth, VOL_BAR_H, (isMuted ? ST77XX_RED : ST77XX_BLUE));
+    updateModeDisplay();
   }
 
   void updateModeDisplay() {
     if (utilMode) return;
     if (sursa == 1) {
       if (isInVolumeMode) {
-        tft.fillTriangle(0, 190, 20, 175, 0, 160, ST77XX_BLACK);
-        tft.fillTriangle(0, 235, 20, 220, 0, 205, ST77XX_RED);
+        clearFrequencyBarTriangle();
+        drawVolumeBarTriangle(ST77XX_RED);
       } else {
-        tft.fillTriangle(0, 190, 20, 175, 0, 160, ST77XX_RED);
-        int barWidth = map(currentVolume, MIN_VOLUME, MAX_VOLUME, 0, SCREEN_WIDTH - 60);
-        tft.fillTriangle(0, 235, 20, 220, 0, 205, (barWidth > 20 ? ST77XX_BLUE : CUSTOM_GREY));
+        tft.fillTriangle(FREQ_TRI_LEFT_X, FREQ_TRI_Y_BOT, FREQ_TRI_APEX_X, FREQ_TRI_Y_MID,
+                         FREQ_TRI_LEFT_X, FREQ_TRI_Y_TOP, ST77XX_RED);
+        int barWidth = map(currentVolume, MIN_VOLUME, MAX_VOLUME, 0, VOL_BAR_MAX_WIDTH);
+        drawVolumeBarTriangle(barWidth > 20 ? ST77XX_BLUE : CUSTOM_GREY);
       }
     } else {
-      tft.fillTriangle(0, 190, 20, 175, 0, 160, ST77XX_BLACK);
+      // No freq marker on RPI/PCD/BT/PCA — never black-fill over the transport row.
+      drawVolumeBarTriangle(isMuted ? ST77XX_WHITE : ST77XX_RED);
+      if (sursa == 3 || sursa == 5) {
+        redrawTransportPrevNextIcons();
+        updateRpiTransportPlayIcon(false);
+      }
     }
   }
 
@@ -1646,17 +1693,15 @@ public:
     // In standby: doar MODE (PB5) poate trezi; restul se ignora
     if (inStandby) {
       if (mcpOk && buttonPressedMcp(MCP_PB5_MODE, lastMode3State, lastModePress)) {
-        exitStandby();
+        tryExitStandby();
       }
       return;
     }
     if (mcpOk && buttonPressedMcp(MCP_PB4_MUTE, lastMuteState, lastMutePress))
       toggleMute();
-    // Buton MODE (PB5) = standby (temporar)
+    // Buton MODE (PB5) = intrare in standby
     if (mcpOk && buttonPressedMcp(MCP_PB5_MODE, lastMode3State, lastModePress)) {
-      standbyState = !standbyState;
-      if (standbyState) enterStandby();
-      else exitStandby();
+      enterStandby();
     }
     if (utilMode == 1) {
       if (eqButtonPressed())
@@ -1821,19 +1866,31 @@ public:
       mcpPresetWasActive = false;
     }
 
-    // Surse: PB6=TUN(1), PB7=BT(2), PB0=RPI(3), PB1=PC(4) (LOW = pressed)
+    // Surse: PB6=TUN(1), PB7=BT(2), PB0=RPI(3), PB1=PC — toggle PCA(4) <-> PCD(5) (LOW = pressed)
+    static bool pcBtnWasPressed = false;
+    const bool pcBtnPressed = !(cachedPortB & (1u << 1));
     int newSource = sursa;
     if (!(cachedPortB & (1u << 6))) newSource = 1;   // TUN
     else if (!(cachedPortB & (1u << 7))) newSource = 2;  // BT
     else if (!(cachedPortB & (1u << 0))) newSource = 3;  // RPI
-    else if (!(cachedPortB & (1u << 1))) newSource = 4;  // PC
-    if (newSource >= 1 && newSource <= 4 && newSource != sursaVeche) {
+    else if (pcBtnPressed) {
+      if (!pcBtnWasPressed) {
+        if (sursa == 4) newSource = 5;
+        else if (sursa == 5) newSource = 4;
+        else newSource = 4;
+      } else {
+        newSource = (sursa == 4 || sursa == 5) ? sursa : 4;
+      }
+    }
+    pcBtnWasPressed = pcBtnPressed;
+    if (newSource >= 1 && newSource <= 5 && newSource != sursaVeche) {
       unsigned long now = millis();
       if (now - lastSourceChangeMs < 500) return;
       lastSourceChangeMs = now;
-      // Physical source select never enters PCD; PCD is a WebUI-only virtual source (5).
       pcdMode = false;
       sursa = newSource;
+      if (sursa == 4) pcAnalogUi = true;
+      else if (sursa == 5) pcAnalogUi = false;
       if (sursa == 3) {
         // User explicitly selected RPI on the physical panel; arm the bridge.
         rpiBridgeArmed = true;
@@ -2390,11 +2447,6 @@ void updateRpiTitleTicker(bool forceRedraw) {
 }
 
 void updateRpiPlayIndicator(bool forceRedraw) {
-  // Dot in the top-right corner of the RPI source button (x: 80..159, y: 0..59).
-  const int dotX = 151;
-  const int dotY = 13;
-  const int dotR = 6;
-
   static bool lastActive = false;
   static bool lastShown = false;
 
@@ -2406,7 +2458,6 @@ void updateRpiPlayIndicator(bool forceRedraw) {
     return;
   }
 
-  // Keep indicator off in standby/util screens.
   bool activeScreen = !standbyState && !fmRadio.utilMode;
   bool rpiPlaying = rpiPlayingFromState(rpiStateBuf);
   bool active = activeScreen && rpiConnected && rpiPlaying;
@@ -2415,7 +2466,7 @@ void updateRpiPlayIndicator(bool forceRedraw) {
   if (active && (forceRedraw || (now - lastRpiBlinkMs >= 500UL))) {
     rpiBlinkOn = !rpiBlinkOn;
     lastRpiBlinkMs = now;
-    forceRedraw = true; // repaint only on blink edge
+    forceRedraw = true;
   }
   if (!active) {
     rpiBlinkOn = false;
@@ -2424,10 +2475,47 @@ void updateRpiPlayIndicator(bool forceRedraw) {
   bool showDot = active && rpiBlinkOn;
   if (!forceRedraw && active == lastActive && showDot == lastShown) return;
 
-  // Restore button background where the dot lives, then draw if needed.
-  fmRadio.tft.fillCircle(dotX, dotY, dotR + 1, CUSTOM_GREY);
+  fmRadio.tft.fillCircle(RPI_PLAY_DOT_X, PLAY_DOT_Y, PLAY_DOT_R + 1, CUSTOM_GREY);
   if (showDot) {
-    fmRadio.tft.fillCircle(dotX, dotY, dotR, ST77XX_RED);
+    fmRadio.tft.fillCircle(RPI_PLAY_DOT_X, PLAY_DOT_Y, PLAY_DOT_R, ST77XX_RED);
+  }
+
+  lastActive = active;
+  lastShown = showDot;
+}
+
+void updatePcPlayIndicator(bool forceRedraw) {
+  static bool lastActive = false;
+  static bool lastShown = false;
+
+  if (standbyState) {
+    lastActive = false;
+    lastShown = false;
+    pcBlinkOn = false;
+    return;
+  }
+
+  bool activeScreen = !standbyState && !fmRadio.utilMode;
+  bool pcPlaying = rpiPlayingFromState(pcStateBuf);
+  bool active = activeScreen && pcBridgeOk && pcPlaying;
+
+  unsigned long now = millis();
+  if (active && (forceRedraw || (now - lastPcBlinkMs >= 500UL))) {
+    pcBlinkOn = !pcBlinkOn;
+    lastPcBlinkMs = now;
+    forceRedraw = true;
+  }
+  if (!active) {
+    pcBlinkOn = false;
+  }
+
+  bool showDot = active && pcBlinkOn;
+  if (!forceRedraw && active == lastActive && showDot == lastShown) return;
+
+  // PCD button uses ST77XX_RED in the top bar — restore with red, not grey.
+  fmRadio.tft.fillCircle(PCD_PLAY_DOT_X, PLAY_DOT_Y, PLAY_DOT_R + 1, ST77XX_RED);
+  if (showDot) {
+    fmRadio.tft.fillCircle(PCD_PLAY_DOT_X, PLAY_DOT_Y, PLAY_DOT_R, ST77XX_GREEN);
   }
 
   lastActive = active;
@@ -2438,13 +2526,19 @@ void updateRpiTransportPlayIcon(bool forceRedraw) {
   static bool lastValid = false;
   static bool lastPlaying = false;
 
-  bool activeScreen = !standbyState && !fmRadio.utilMode && (fmRadio.sursa == 3 || fmRadio.sursa == 4 || fmRadio.sursa == 5);
+  // Transport play/pause only on RPI + PCD — never on PCA (analog-only screen).
+  bool activeScreen = !standbyState && !fmRadio.utilMode && (fmRadio.sursa == 3 || fmRadio.sursa == 5);
   if (!activeScreen) {
+    if (lastValid) {
+      const int x0 = TRANSPORT_BTN0_X;
+      const int w = (TRANSPORT_BTN2_X + TRANSPORT_BTN_W) - x0;
+      fmRadio.tft.fillRect(x0, TRANSPORT_ROW_Y, w, TRANSPORT_ROW_H, ST77XX_BLACK);
+    }
     lastValid = false;
     return;
   }
 
-  const char *st = (fmRadio.sursa == 5) ? pcStateBuf : ((fmRadio.sursa == 4) ? pcStateBuf : rpiStateBuf);
+  const char *st = (fmRadio.sursa == 5) ? pcStateBuf : rpiStateBuf;
   bool rpiIsPlaying = rpiPlayingFromState(st);
   if (!forceRedraw && lastValid && (lastPlaying == rpiIsPlaying)) return;
 
@@ -2465,11 +2559,68 @@ void updateRpiTransportPlayIcon(bool forceRedraw) {
 // Enter/Exit Standby Helpers
 //------------------------------------
 
-void enterStandby() {
-  fmRadio.flushSettingsIfDue(true);
+static bool i2cProbeAddr(uint8_t addr) {
+  Wire.beginTransmission(addr);
+  return Wire.endTransmission() == 0;
+}
+
+static bool i2cProbeMcpAddr() {
+  if (mcpI2cAddr != 0 && i2cProbeAddr(mcpI2cAddr)) {
+    cachedMcpOk = true;
+    return true;
+  }
+  for (uint8_t addr = 0x20; addr <= 0x27; addr++) {
+    if (i2cProbeAddr(addr)) {
+      mcpI2cAddr = addr;
+      cachedMcpOk = true;
+      return true;
+    }
+  }
+  cachedMcpOk = false;
+  return false;
+}
+
+void refreshI2cPresence() {
+  tda7439Present = i2cProbeAddr(0x44);
+  cachedTdaOk = tda7439Present;
+  cachedRtcOk = i2cProbeAddr(0x68);
+  i2cProbeMcpAddr();
+  mcpOk = cachedMcpOk;
+  cachedSi47Ok = i2cProbeAddr(SI4703_ADDR);
+  i2cAllDevicesPresent = cachedTdaOk && cachedRtcOk && cachedMcpOk && cachedSi47Ok;
+  lastSystemInfoCacheMs = millis();
+}
+
+static void assertAudioPowerRailOn() {
+  digitalWrite(POWER_INDICATOR_PIN, HIGH);
+}
+
+static void muteTdaIfPresent() {
+  refreshI2cPresence();
+  if (tda7439Present) {
+    tda7439.setVolume(0);
+  }
+}
+
+bool tryExitStandby() {
+  if (!inStandby && !standbyState) {
+    return true;
+  }
+  exitStandby();
+  return true;
+}
+
+void enterStandby(bool bootEntry) {
+  if (!bootEntry) {
+    fmRadio.flushSettingsIfDue(true);
+  }
   inStandby = true;
   standbyState = true;
-  standbyStartTime = rtc.now();
+  if (cachedRtcOk) {
+    standbyStartTime = rtc.now();
+  } else {
+    standbyStartTime = DateTime(2020, 1, 1, 0, 0, 0);
+  }
   standbyStartMs = millis();
   fmRadio.tft.fillScreen(ST77XX_BLACK);
   forceFullTimeRedraw = true;  // Force full redraw on next time update
@@ -2479,35 +2630,36 @@ void enterStandby() {
   setEncoderCount(0);
   encoderLastEncVal = 0;
 
-  // Mute TDA7439 + stare UI (fără updateVolumeDisplay — urmează fillScreen în showtimestandBy)
-  if (!fmRadio.isMuted) {
-    fmRadio.isMuted = true;
-    Wire.beginTransmission(0x44);
-    if (Wire.endTransmission() == 0) {
-      tda7439.setVolume(0);
-    }
+  // Standby = TDA mute only; GPIO33 stays HIGH permanently.
+  assertAudioPowerRailOn();
+  fmRadio.isMuted = true;
+  muteTdaIfPresent();
+  if (!bootEntry) {
     setEncoderCount(fmRadio.currentVolume);
     fmRadio.saveSettings();
-  } else {
-    Wire.beginTransmission(0x44);
-    if (Wire.endTransmission() == 0) {
-      tda7439.setVolume(0);
-    }
+    Serial.println("[STBY] Standby — TDA mute only (GPIO33=HIGH)");
   }
 
-  // Serial.println("Entering Standby mode");
-  // Immediately render standby clock/date so the screen isn't left blank
   showtimestandBy();
 }
 
 void exitStandby() {
+  assertAudioPowerRailOn();
+
   inStandby = false;
   standbyState = false;
   standbyFullRedrawPending = true;
   rtc.begin();
   delay(10);
 
-  delay(500); // Wait for components to stabilize
+  refreshI2cPresence();
+  if (!cachedSi47Ok) {
+    resetSI4703Hardware();
+    delay(40);
+    refreshI2cPresence();
+  }
+
+  delay(100);
 
   // Reinit I2C si initializeaza SI4703 la power ON
   Wire.begin(RADIO_SDAPIN, RADIO_SCLPIN);
@@ -2537,7 +2689,12 @@ void exitStandby() {
 
   // Re-apply saved audio settings to TDA7439 after wake
   fmRadio.loadEqualizer();
-  applyTDA7439SettingsForCurrentSource();
+  if (tda7439Present) {
+    applyTDA7439SettingsForCurrentSource();
+  } else {
+    Serial.println("[STBY] TDA7439 not on I2C yet — UI active, audio rail is on");
+    setTDA7439InputForSource(fmRadio.sursa);
+  }
 
   // Reset encoder to current value so no jump occurs
   if (fmRadio.isInVolumeMode)
@@ -2629,6 +2786,32 @@ void showTime() {
 }
 
 
+
+static void drawStandbyI2cBanner(bool forceRedraw) {
+  static uint8_t prevMask = 0xFF;
+  uint8_t mask = 0;
+  if (!cachedTdaOk) mask |= 1;
+  if (!cachedMcpOk) mask |= 2;
+  if (!cachedRtcOk) mask |= 4;
+  if (!cachedSi47Ok) mask |= 8;
+  if (!forceRedraw && mask == prevMask) {
+    return;
+  }
+  prevMask = mask;
+  fmRadio.tft.fillRect(0, STBY_I2C_MSG_Y, SCREEN_WIDTH, STBY_I2C_MSG_H, ST77XX_BLACK);
+  if (mask == 0) {
+    return;
+  }
+  fmRadio.tft.setTextSize(1);
+  fmRadio.tft.setTextColor(ST77XX_RED);
+  fmRadio.tft.setCursor(5, STBY_I2C_MSG_Y + 2);
+  fmRadio.tft.print("Lipsa I2C:");
+  fmRadio.tft.setCursor(5, STBY_I2C_MSG_Y + 13);
+  if (!cachedTdaOk) fmRadio.tft.print("TDA7439 ");
+  if (!cachedMcpOk) fmRadio.tft.print("MCP ");
+  if (!cachedRtcOk) fmRadio.tft.print("RTC ");
+  if (!cachedSi47Ok) fmRadio.tft.print("SI4703 ");
+}
 
 void showtimestandBy() {
   if (!inStandby) return;
@@ -2820,6 +3003,8 @@ void showtimestandBy() {
       }
     }
   }
+
+  drawStandbyI2cBanner(needFullStandbyRedraw || standbyDidFullRedraw || dayDateChanged || anyTimeSlotChanged);
 }
 
 //------------------------------------
@@ -2944,41 +3129,39 @@ void checkTouch() {
             applyTDA7439SettingsForCurrentSource();
             FMRadioController::instance->updateSelectedSourceDisplay();
             FMRadioController::instance->updateMainContent();
+            FMRadioController::instance->updateVolumeDisplay();
             FMRadioController::instance->saveSettings();
           }
           return;
         }
-        // Transport row band (Prev/Play/Next) - should match draw positions.
+        // Transport row (Prev / Play-Pause / Next) — same mappedX system as top source bar (ux).
         const bool rpiButtonBand =
           (mappedY >= (TRANSPORT_ROW_Y - 5)) &&
           (mappedY <= (TRANSPORT_ROW_Y + TRANSPORT_ROW_H + 5));
-        // RPI + PC transport: aceleași dreptunghiuri; Prev/Play/Next = aceeași mapare tx ca la RPi
-        // IMPORTANT: toate hitbox-urile sunt în coordonata tx (mappedX + offset),
-        // altfel PCA/PCD și Prev/Play/Next se decalibrează relativ unul față de altul.
         if ((FMRadioController::instance->sursa == 3 || FMRadioController::instance->sursa == 5) && rpiButtonBand) {
-          int tx = constrain(mappedX + RPI_TOUCH_X_OFFSET, 0, SCREEN_WIDTH - 1);
           int tbtn = -1;
-          if (tx <= TRANSPORT_TX_MAX0) tbtn = 0;
-          else if (tx <= TRANSPORT_TX_MAX1) tbtn = 1;
-          else if (tx <= TRANSPORT_TX_MAX2) tbtn = 2;
+          if (mappedX >= TRANSPORT_BTN0_X && mappedX < TRANSPORT_BTN0_X_MAX) {
+            tbtn = 0; // left = PREV
+          } else if (mappedX >= TRANSPORT_BTN1_X && mappedX < TRANSPORT_BTN1_X_MAX) {
+            tbtn = 1; // center = PLAY/PAUSE
+          } else if (mappedX >= TRANSPORT_BTN2_X && mappedX < TRANSPORT_BTN2_X_MAX) {
+            tbtn = 2; // right = NEXT
+          }
 
           if (tbtn >= 0) {
             if (!rpiTouchLatched) {
               rpiTouchLatched = true;
               if (FMRadioController::instance->sursa == 3) {
-                // RPi: Moode controls
-                if (tbtn == 0) sendRpiCommand("NEXT"); // swap PREV/NEXT to match on-screen behavior
+                if (tbtn == 0) sendRpiCommand("PREV");
                 else if (tbtn == 1) sendRpiCommand("PLAYPAUSE");
-                else sendRpiCommand("PREV");
-              } else { // PCA/PCD: foobar controls
-                // Foobar: keep natural mapping (left=PREV, right=NEXT).
+                else sendRpiCommand("NEXT");
+              } else {
                 if (tbtn == 0) sendPcCommand("PREV");
                 else if (tbtn == 1) sendPcCommand("PLAYPAUSE");
                 else sendPcCommand("NEXT");
               }
             }
           } else {
-            // Allow immediate retrigger if finger slides back over a button.
             rpiTouchLatched = false;
           }
           return;
@@ -3007,6 +3190,7 @@ void checkTouch() {
             applyTDA7439SettingsForCurrentSource();
             FMRadioController::instance->updateSelectedSourceDisplay();
             FMRadioController::instance->updateMainContent();
+            FMRadioController::instance->updateVolumeDisplay();
             FMRadioController::instance->saveSettings();
           }
         }
@@ -3118,6 +3302,12 @@ static void ntpSyncTask(void *param) {
 // WiFi + NTP Sync Function
 //------------------------------------
 void connectToWiFi() {
+#if !ENABLE_WIFI
+  WiFi.disconnect(true, true);
+  WiFi.mode(WIFI_OFF);
+  Serial.println("[WiFi] OFF — ENABLE_WIFI=0 (test RF; WebUI/OTA/PC bridge HTTP indisponibile)");
+  return;
+#endif
   // Start WiFi in Station mode
   WiFi.mode(WIFI_STA);
   // Reduce latency caused by WiFi modem sleep
@@ -3156,6 +3346,9 @@ void connectToWiFi() {
 
 // Dupa multe ore / standby, AP-ul poate deconecta clientul; fara reconectare ramane fara IP si Web UI + mDNS nu raspund.
 void maintainWiFiConnection() {
+#if !ENABLE_WIFI
+  return;
+#endif
   static wl_status_t prevWifi = WL_IDLE_STATUS;
   static unsigned long lastReconnectMs = 0;
   const wl_status_t st = WiFi.status();
@@ -3279,12 +3472,14 @@ static bool serial2TryPrint(const char *s) {
   return serial2TryWriteBytes((const uint8_t *)s, len);
 }
 
+static inline bool isRpiUartMonitorActive() {
+  // Keep Moode STAT alive for the RPI-button play dot on every source (not only when RPI is selected).
+  return !standbyState;
+}
+
 static inline bool isRpiContextActive() {
-  // Keep all other sources fully independent from RPi boot/noise.
-  // Enable UART only when the active source is actually RPI (not standby, not PCD).
-  // NOTE: `rpiBridgeArmed` was previously required to avoid UART noise, but it can leave RPI "offline"
-  // after reboot or certain source transitions. For reliability, keep UART active whenever source=RPI.
-  return (!standbyState) && (fmRadio.sursa == 3) && (!pcdMode);
+  // Command bridge + full RPI metadata UI only on the RPI source.
+  return isRpiUartMonitorActive() && (fmRadio.sursa == 3) && (!pcdMode);
 }
 
 void initRpiSerial() {
@@ -3403,8 +3598,6 @@ void setPcAnalogUi(bool enabled, bool persistPrefs) {
     updatePcNowPlayingUi(true);
   }
 
-  updateRpiTransportPlayIcon(true);
-
   if (persistPrefs) {
     fmRadio.saveSettings();
   }
@@ -3501,7 +3694,9 @@ void processPcStatLine(const char *line) {
   if (newState[0] == '\0') strcpy(newState, "unknown");
   normalizePlayerState(newState, sizeof(newState));
 
-  bool changed = (strcmp(newState, pcStateBuf) != 0) || (strcmp(newTitle, pcTitleBuf) != 0) || (strcmp(newArtist, pcArtistBuf) != 0) || (strcmp(newExtra, pcExtraBuf) != 0);
+  bool stateChanged = (strcmp(newState, pcStateBuf) != 0);
+  bool changed = stateChanged || (strcmp(newTitle, pcTitleBuf) != 0) || (strcmp(newArtist, pcArtistBuf) != 0) ||
+                 (strcmp(newExtra, pcExtraBuf) != 0);
 
   strncpy(pcStateBuf, newState, sizeof(pcStateBuf) - 1);
   pcStateBuf[sizeof(pcStateBuf) - 1] = '\0';
@@ -3516,20 +3711,23 @@ void processPcStatLine(const char *line) {
   // Bridge connectivity is tracked via lastPcHttpCode in pollPcBridge().
   lastPcRxMs = millis();
 
-  if (changed && !standbyState && !fmRadio.utilMode && (fmRadio.sursa == 4 || fmRadio.sursa == 5 || fmRadio.sursa == 3)) {
-    if (!pcAnalogUi) {
-      updatePcNowPlayingUi(true);
-    }
+  if (!standbyState && !fmRadio.utilMode && stateChanged) {
+    updatePcPlayIndicator(true);
+  }
+
+  if (changed && !standbyState && !fmRadio.utilMode && fmRadio.sursa == 5) {
+    updatePcNowPlayingUi(true);
     updateRpiTransportPlayIcon(true);
+  } else if (changed && !standbyState && !fmRadio.utilMode && fmRadio.sursa == 4 && !pcAnalogUi) {
+    updatePcNowPlayingUi(true);
   }
 }
 
 void pollPcBridge() {
-  // Foobar bridge active on PCA (source 4) and on PCD mode (source 3 + pcdMode).
+  // Poll foobar /state on every source (green PCD dot + metadata when on PCA/PCD).
   // Do NOT skip while utilMode: same rationale as pcBridgeTask() — otherwise /state never
   // updates, WebUI sticks on Offline, and transport metadata goes stale until UTIL exits.
   if (standbyState) return;
-  if (!(fmRadio.sursa == 4 || fmRadio.sursa == 5)) return;
   if (WiFi.status() != WL_CONNECTED) return;
   if (!PC_BRIDGE_HOST || !PC_BRIDGE_HOST[0]) return;
 
@@ -3609,10 +3807,8 @@ void processRpiLine(const char *line) {
   if (!line) return;
   line = skipSpaces(line);
   if (strncmp(line, "STAT|", 5) != 0) return;
-  // While the UI is in PC/foobar mode, the Raspberry UART bridge may still stream STAT lines.
-  // Do not let those updates clobber the RPi metadata buffers (they are reused for PC title ticker).
-  // Only block STAT updates while in PCA/PCD screens (they reuse buffers for foobar UI).
-  if (!standbyState && (fmRadio.sursa == 4 || fmRadio.sursa == 5)) return;
+  // On PCA/PCD screens, foobar reuses rpiTitleBuf etc. — still parse STAT for Moode play state/dot.
+  const bool blockRpiMetadataBuffers = !standbyState && (fmRadio.sursa == 4 || fmRadio.sursa == 5);
   // #region agent log: H2 STAT redraw spikes
   profStatCount++;
   // #endregion
@@ -3646,22 +3842,30 @@ void processRpiLine(const char *line) {
   bool artistChanged = (strcmp(newArtistBuf, rpiArtistBuf) != 0);
   bool fileChanged = (strcmp(newFileBuf, rpiFileBuf) != 0);
   bool majorChanged = stateChanged || titleChanged || artistChanged;
+  const bool wasRpiConnected = rpiConnected;
   strncpy(rpiStateBuf, newStateBuf, sizeof(rpiStateBuf) - 1);
   rpiStateBuf[sizeof(rpiStateBuf) - 1] = '\0';
-  strncpy(rpiTitleBuf, newTitleBuf, sizeof(rpiTitleBuf) - 1);
-  rpiTitleBuf[sizeof(rpiTitleBuf) - 1] = '\0';
-  strncpy(rpiArtistBuf, newArtistBuf, sizeof(rpiArtistBuf) - 1);
-  rpiArtistBuf[sizeof(rpiArtistBuf) - 1] = '\0';
-  strncpy(rpiFileBuf, newFileBuf, sizeof(rpiFileBuf) - 1);
-  rpiFileBuf[sizeof(rpiFileBuf) - 1] = '\0';
+  if (!blockRpiMetadataBuffers) {
+    strncpy(rpiTitleBuf, newTitleBuf, sizeof(rpiTitleBuf) - 1);
+    rpiTitleBuf[sizeof(rpiTitleBuf) - 1] = '\0';
+    strncpy(rpiArtistBuf, newArtistBuf, sizeof(rpiArtistBuf) - 1);
+    rpiArtistBuf[sizeof(rpiArtistBuf) - 1] = '\0';
+    strncpy(rpiFileBuf, newFileBuf, sizeof(rpiFileBuf) - 1);
+    rpiFileBuf[sizeof(rpiFileBuf) - 1] = '\0';
+  }
   rpiConnected = true;
   lastRpiRxMs = millis();
 
+  if (!standbyState && !fmRadio.utilMode && stateChanged) {
+    updateRpiPlayIndicator(true);
+  }
+
   // Live UI refresh on RPi screen (throttled) so Prev/Next updates metadata quickly.
   static unsigned long lastUiUpdateMs = 0;
-  if (!standbyState && !fmRadio.utilMode && (fmRadio.sursa == 3 && !pcdMode) && (majorChanged || fileChanged)) {
+  if (!blockRpiMetadataBuffers && !standbyState && !fmRadio.utilMode && (fmRadio.sursa == 3 && !pcdMode) &&
+      (!wasRpiConnected || majorChanged || fileChanged)) {
     unsigned long now = millis();
-    if (now - lastUiUpdateMs >= 280UL) {
+    if (!wasRpiConnected || (now - lastUiUpdateMs >= 280UL)) {
       fmRadio.updateMainContent();
       updateRpiTransportPlayIcon(true);
       updateRpiPlayIndicator(true);
@@ -3711,18 +3915,18 @@ void pollRpiSerial() {
   const unsigned long pollIntervalMs = rpiConnected ? onlinePollMs : offlinePollMs;
   const unsigned long minSilenceMs = rpiConnected ? 1800UL : 8000UL;
   // Bridge already pushes STAT periodically; request GET only when updates look stale.
-  // În standby cerem tot GET ca să vedem dacă Moode e în play (indicator pe ecran).
-  if ((standbyState || (!standbyState && fmRadio.sursa == 3 && !pcdMode))
-      && (now - lastRpiPollMs >= pollIntervalMs)
-      && (now - lastRpiRxMs >= minSilenceMs)) {
+  if ((now - lastRpiPollMs >= pollIntervalMs) && (now - lastRpiRxMs >= minSilenceMs)) {
     if (serial2TryPrint("GET\n")) {
       lastRpiPollMs = now;
     }
   }
   if (rpiConnected && (now - lastRpiRxMs >= 5000UL)) {
     rpiConnected = false;
-    if (!standbyState && !fmRadio.utilMode && fmRadio.sursa == 3) {
-      fmRadio.updateMainContent();
+    if (!standbyState && !fmRadio.utilMode) {
+      updateRpiPlayIndicator(true);
+      if (fmRadio.sursa == 3) {
+        fmRadio.updateMainContent();
+      }
     }
   }
   // #region agent log: H3 measure pollRpiSerial spikes
@@ -3805,7 +4009,7 @@ void setup() {
 
   Serial.println("Starting setup...");
 
-  // GPIO33: indicator / alimentare logică — HIGH la pornire; nu se comută la standby
+  // GPIO33: audio PSU enable — always HIGH from boot
   pinMode(POWER_INDICATOR_PIN, OUTPUT);
   digitalWrite(POWER_INDICATOR_PIN, HIGH);
   pinMode(RADIO_LED_PIN, OUTPUT);
@@ -3819,50 +4023,40 @@ void setup() {
   }
   // PC_DIGITAL_STATUS_PIN was already initialized at the top of setup() to keep DAC probe stable.
 
-  // Initialize I2C with explicit pins
+  // I2C: short per-transaction timeout so an empty/stuck bus cannot block boot for minutes.
   Serial.println("Initializing I2C...");
-  Wire.begin(RADIO_SDAPIN, RADIO_SCLPIN);
-  delay(100); // Give I2C bus time to stabilize
+  initI2CBus();
+  delay(95);
 
   scanI2CBus();
-  
-  // Initialize TDA7439
+
+  tda7439Present = false;
   Serial.println("Initializing TDA7439...");
-  // Legacy TDA7439 library: no explicit begin(); rely on Wire.begin() only
-  
-  // Check if TDA7439 is responding
   Wire.beginTransmission(0x44);
   byte error = Wire.endTransmission();
   if (error != 0) {
-    Serial.print("TDA7439 Error: ");
-    Serial.println(error);
-    Serial.println("Please check TDA7439 connections:");
-    Serial.println("1. SDA and SCL connections");
-    Serial.println("2. Power supply to TDA7439");
-    Serial.println("3. I2C address (should be 0x44)");
+    Serial.print("[TDA7439] Not present (I2C error ");
+    Serial.print(error);
+    Serial.println(") — continuing without TDA.");
   } else {
-    Serial.println("TDA7439 initialized successfully");
+    tda7439Present = true;
+    Serial.println("TDA7439 responding on I2C");
   }
-  
-  // Check I2C bus
+
   Wire.beginTransmission(SI4703_ADDR);
   error = Wire.endTransmission();
   if (error != 0) {
-    Serial.print("I2C Error: ");
-    Serial.println(error);
-    Serial.println("Please check I2C connections:");
-    Serial.print("SDA: GPIO");
-    Serial.println(RADIO_SDAPIN);
-    Serial.print("SCL: GPIO");
-    Serial.println(RADIO_SCLPIN);
-  } else {
-    Serial.println("I2C bus OK");
+    Serial.println("[SI4703] Not on I2C yet (normal until radio reset) — will probe later.");
   }
 
   Serial.println("SPI.begin()");
   SPI.begin();
   Serial.println("rtc.begin()");
-  rtc.begin();
+  if (!rtc.begin()) {
+    Serial.println("[RTC] DS3231 not found — continuing without hardware clock.");
+  } else {
+    Serial.println("[RTC] DS3231 OK");
+  }
   Serial.println("ts.begin()");
   fmRadio.ts.begin();
 
@@ -3871,9 +4065,16 @@ void setup() {
   encoderLastEncVal = fmRadio.currentVolume;
   Serial.println("MCP23017 and encoder count initialized");
 
+  Serial.println("fmRadio.loadSettings()");
+  fmRadio.loadSettings();
+
+  // TFT init is deferred until after WiFi (ESP32 SPI/display often needs re-init after radio bring-up).
+  fmRadio.initButtons();
+  Serial.println("[BOOT] Buttons OK — TFT init after WiFi");
+
   connectToWiFi();
 
-#if defined(ARDUINO_ARCH_ESP32)
+#if defined(ARDUINO_ARCH_ESP32) && ENABLE_WIFI
   // Run scheduled (hourly) NTP sync in the background to avoid UI freezes.
   // Manual sync from the touchscreen button intentionally remains blocking.
   if (ntpSyncTaskHandle == nullptr) {
@@ -3891,8 +4092,11 @@ void setup() {
 
   // First scheduled cycle: delay after boot to avoid WiFi/SNTP churn while Web UI is starting up.
   // (User reported a ~10–15s post-boot freeze window.)
+#if ENABLE_WIFI
   nextNtpSyncDueMs = millis() + 180000UL; // 3 minutes
+#endif
 
+#if ENABLE_WIFI
   // --- OTA SETUP ---
   ArduinoOTA.setHostname("flo-amp");
   ArduinoOTA.setPassword("quickprint");
@@ -3920,75 +4124,57 @@ void setup() {
   });
   ArduinoOTA.begin();
   Serial.println("OTA Ready");
+#endif
 
+  Serial.print("[BUILD] ENABLE_WIFI=");
+  Serial.println((int)ENABLE_WIFI);
   Serial.print("[BUILD] PC_ONLY_FOOBAR=");
   Serial.println((int)PC_ONLY_FOOBAR);
 
-  Serial.println("fmRadio.loadSettings()");
-  fmRadio.loadSettings();
-  // Restored sursa from NVS must arm the RPi UART bridge; otherwise rpiBridgeArmed stays false from boot
-  // and RPI shows offline / never receives STAT until user presses the physical RPI button or POST /source.
   if (fmRadio.sursa == 3) {
     rpiBridgeArmed = true;
     Serial.println("[RPI] Bridge armed from saved source=RPI");
-    // Bring UART up immediately so we can receive STAT without requiring another UI action.
-#if !PC_ONLY_FOOBAR
-    setRpiUartEnabled(true);
-    rpiForceGetAtMs = millis() + 220UL;
-#endif
   }
 
-  // No PC audio routing mux.
-
-  // Ensure SI4703 is in 2‑wire (I2C) mode and bus is healthy, then detect
-  i2cBusRecover();
-  resetSI4703Hardware();
-  si4703Powered = detectSI4703();
-  if (si4703Powered) {
-    fmRadio.initRadio();
-    fmRadio.radio.setFrequency(fmRadio.currentFrequency * 100);
-    fmRadio.radio.setVolume(10);
-    fmRadio.radio.attachReceiveRDS(FMRadioController::RDS_process);
-    Serial.println("SI4703 detected and initialized in setup().");
+  // FM optional — never block boot; skip if not on I2C (no hw reset on empty bus).
+  si4703Powered = false;
+  if (detectSI4703()) {
+    Serial.println("[SI4703] on bus — hardware reset + init");
+    if (resetSI4703Hardware() && fmRadio.initRadio()) {
+      fmRadio.radio.setFrequency(fmRadio.currentFrequency * 100);
+      fmRadio.radio.setVolume(10);
+      fmRadio.radio.attachReceiveRDS(FMRadioController::RDS_process);
+      Serial.println("[SI4703] FM ready");
+    } else {
+      si4703Powered = false;
+      Serial.println("[SI4703] init failed — FM off");
+    }
   } else {
-    Serial.println("SI4703 not detected, running in no-radio mode.");
+    Serial.println("[SI4703] not on I2C — FM off");
   }
-  
-  // Initialize the display AFTER radio init to avoid shared RESET conflicts
-  Serial.println("Calling fmRadio.initDisplay()...");
-  fmRadio.initDisplay();
-  Serial.println("Display (initDisplay) called in setup()");
-  fmRadio.initButtons();
-  // Apply saved audio settings to TDA7439 for the current source
-  applyTDA7439SettingsForCurrentSource();
-  // Retry shortly after power-up to ensure gain is latched
-  delay(50);
-  applyTDA7439SettingsForCurrentSource();
-  // Schedule a final post-boot apply a bit later to catch late power-up of TDA7439 rails
-  postBootAudioApplyPending = true;
-  postBootAudioApplyAt = millis() + 400;
-  // Force startup volume to 10 on power-on
-  fmRadio.currentVolume = 10;
-  if (si4703Powered) {
-    fmRadio.radio.setVolume(fmRadio.currentVolume);
+
+  if (tda7439Present) {
+    applyTDA7439SettingsForCurrentSource();
+    delay(50);
+    applyTDA7439SettingsForCurrentSource();
+    postBootAudioApplyPending = true;
+    postBootAudioApplyAt = millis() + 400;
+    if (si4703Powered) {
+      fmRadio.radio.setVolume(fmRadio.currentVolume);
+    }
+    tda7439.setVolume(fmRadio.currentVolume);
+    noteTdaWrite("boot", -1, fmRadio.currentVolume);
+  } else {
+    postBootAudioApplyPending = false;
+    setTDA7439InputForSource(fmRadio.sursa);
   }
-  tda7439.setVolume(fmRadio.currentVolume);
-  noteTdaWrite("boot", -1, fmRadio.currentVolume);
-  delay(5);
-  setEncoderCount(fmRadio.currentVolume);
-  encoderLastEncVal = fmRadio.currentVolume;
-  fmRadio.updateVolumeDisplay();
-  fmRadio.drawInitialScreen();
-  fmRadio.updateModeDisplay();
-  fmRadio.updateSelectedSourceDisplay();
-  fmRadio.utilMode = false;
-  fmRadio.wasSetup = false;
 
   // --- Web server setup ---
-#if ENABLE_WEBUI
+#if ENABLE_WEBUI && ENABLE_WIFI
   server.on("/", handleRoot);
   // v2 API
   server.on("/api/v2/state", HTTP_GET, handleApiV2State);
+  server.on("/api/v2/ping", HTTP_GET, handleApiV2Ping);
   server.on("/api/v2/power", HTTP_POST, handleApiV2Power);
   server.on("/api/v2/mute", HTTP_POST, handleApiV2Mute);
   server.on("/api/v2/volume", HTTP_POST, handleApiV2Volume);
@@ -4023,16 +4209,16 @@ void setup() {
    * === WEBUI_V1_END ===
    */
   server.begin();
+#elif ENABLE_WEBUI && !ENABLE_WIFI
+  Serial.println("[WebUI] skipped — ENABLE_WIFI=0");
 #endif
-#if defined(ARDUINO_ARCH_ESP32) && ENABLE_WEBUI
+#if defined(ARDUINO_ARCH_ESP32) && ENABLE_WEBUI && ENABLE_WIFI
   // Start accepting TCP immediately; do not wait for mDNS / I2C cache below (was adding 0.2–1.2s dead air).
   if (webServerTaskHandle == nullptr) {
     xTaskCreatePinnedToCore(webServerTask, "webServerTask", 16384, nullptr, 2, &webServerTaskHandle, 0);
   }
 #endif
-  // Initializare cache system info (I2C o singura data in setup)
-  Wire.beginTransmission(0x44);
-  cachedTdaOk = (Wire.endTransmission() == 0);
+  cachedTdaOk = tda7439Present;
   Wire.beginTransmission(0x68);
   cachedRtcOk = (Wire.endTransmission() == 0);
   cachedMcpOk = (mcpI2cAddr != 0) || mcpOk;
@@ -4069,10 +4255,13 @@ void setup() {
 
  // Removed debug direct volume write that overwrote saved state
 
-  tda7439.spkAtt(0); // Set speaker attenuation to middle value at startup
-  
-  // Run a brief TDA7439 communication test and report to Serial
-  testTDA7439Comms();
+  if (tda7439Present) {
+    tda7439.spkAtt(0);
+    testTDA7439Comms();
+  }
+
+  bootEnterStandbyAtEnd();
+  Serial.println("[BOOT] Setup complete — GPIO33=HIGH always; standby = TDA mute + UI.");
 }
 
 static void tickSourceTransitionsAndBridgeIo() {
@@ -4083,7 +4272,7 @@ static void tickSourceTransitionsAndBridgeIo() {
   const bool rpiContextActive = false;
 #else
   const bool rpiContextActive = isRpiContextActive();
-  setRpiUartEnabled(rpiContextActive);
+  setRpiUartEnabled(isRpiUartMonitorActive());
 #endif
 
   // Entering RPi source: force an immediate state read (unless in PCD mode).
@@ -4183,6 +4372,7 @@ static void tickSourceTransitionsAndBridgeIo() {
   updateRpiTransportPlayIcon(false);
   updateRpiPlayIndicator(false);
 #endif
+  updatePcPlayIndicator(false);
   // Coalesce frequent UI-originated preference writes.
   fmRadio.flushSettingsIfDue(false);
 }
@@ -4251,6 +4441,7 @@ static void tickPeriodicSchedulers() {
   }
 
   // Re-sync RTC from NTP every hour starting from boot.
+#if ENABLE_WIFI
   if ((long)(millis() - nextNtpSyncDueMs) >= 0) {
 #if defined(ARDUINO_ARCH_ESP32)
     if (!ntpSyncInProgress && !ntpSyncRequested && ntpSyncTaskHandle != nullptr) {
@@ -4265,6 +4456,7 @@ static void tickPeriodicSchedulers() {
       nextNtpSyncDueMs = millis() + NTP_SYNC_INTERVAL_MS;
     }
   }
+#endif
 }
 
 static void tickDeferredAppliesAndActions() {
@@ -4277,21 +4469,26 @@ static void tickDeferredAppliesAndActions() {
     // NVS read belongs in main loop, not in the HTTP handler (was stretching /api/v2/source timeline).
     fmRadio.loadEqualizer();
     applyTDA7439SettingsForCurrentSource();
+    fmRadio.saveSettings();
     audioApplyPending = false;
   }
 
   if (powerOnPending) {
     powerOnPending = false;
-    exitStandby();
+    tryExitStandby();
   } else if (powerOffPending) {
     powerOffPending = false;
     enterStandby();
   }
 
-  if (buttonPressed(STANDBY_CTRL_PIN, lastStandbyState, lastStandbyPressTime)) {
-    standbyState = !standbyState;
-    if (standbyState) enterStandby();
-    else exitStandby();
+  if (bootUiReadyMs != 0 && (millis() - bootUiReadyMs) >= 3000UL) {
+    if (buttonPressed(STANDBY_CTRL_PIN, lastStandbyState, lastStandbyPressTime)) {
+      if (standbyState) {
+        tryExitStandby();
+      } else {
+        enterStandby();
+      }
+    }
   }
 
   digitalWrite(RADIO_LED_PIN, (!standbyState && fmRadio.sursa == 1) ? HIGH : LOW);
@@ -4334,7 +4531,7 @@ static void tickDeferredAppliesAndActions() {
     volumeApplyPending = false;
   }
 
-  if (eqApplyPending && !standbyState) {
+  if (eqApplyPending && !standbyState && tda7439Present) {
     int tdaGain = (Gain + 45) / 3; // 0..15
     tda7439.inputGain(tdaGain);
     delay(1);
@@ -4365,6 +4562,7 @@ static void tickDeferredAppliesAndActions() {
     } else {
       fmRadio.updateSelectedSourceDisplay();
       fmRadio.updateMainContent();
+      fmRadio.updateVolumeDisplay();
     }
     uiRefreshPending = false;
   }
@@ -4475,6 +4673,7 @@ void loop() {
   updateRpiTitleTicker(false);
   updateRpiTransportPlayIcon(false);
   updateRpiPlayIndicator(false);
+  updatePcPlayIndicator(false);
 
   // Coalesce frequent UI-originated preference writes.
   fmRadio.flushSettingsIfDue(false);
@@ -4635,17 +4834,21 @@ void loop() {
   // Handle power transitions requested by HTTP
   if (powerOnPending) {
     powerOnPending = false;
-    exitStandby();
+    tryExitStandby();
   } else if (powerOffPending) {
     powerOffPending = false;
     enterStandby();
   }
 
-  // GPIO32: standby button (toggle on press)
-  if (buttonPressed(STANDBY_CTRL_PIN, lastStandbyState, lastStandbyPressTime)) {
-    standbyState = !standbyState;
-    if (standbyState) enterStandby();
-    else exitStandby();
+  // GPIO32: standby button (toggle on press) — grace period after boot avoids false trigger.
+  if (bootUiReadyMs != 0 && (millis() - bootUiReadyMs) >= 3000UL) {
+    if (buttonPressed(STANDBY_CTRL_PIN, lastStandbyState, lastStandbyPressTime)) {
+      if (standbyState) {
+        tryExitStandby();
+      } else {
+        enterStandby();
+      }
+    }
   }
 
   // GPIO17: radio LED ON when FM source selected and not standby (works even if SI4703 not detected)
@@ -4681,7 +4884,7 @@ void loop() {
   }
 
   // Apply pending volume change (deferred from HTTP handler)
-  if (volumeApplyPending && !standbyState) {
+  if (volumeApplyPending && !standbyState && tda7439Present) {
     int v = pendingVolume;
     tda7439.setVolume(v);
     setEncoderCount(v);
@@ -4692,7 +4895,7 @@ void loop() {
   }
 
   // Apply pending EQ change (deferred from HTTP handler)
-  if (eqApplyPending && !standbyState) {
+  if (eqApplyPending && !standbyState && tda7439Present) {
     int tdaGain = (Gain + 45) / 3; // 0..15
     tda7439.inputGain(tdaGain);
     delay(1);
@@ -4724,6 +4927,7 @@ void loop() {
     } else {
       fmRadio.updateSelectedSourceDisplay();
       fmRadio.updateMainContent();
+      fmRadio.updateVolumeDisplay();
     }
     uiRefreshPending = false;
   }
@@ -4750,11 +4954,10 @@ void loop() {
 
     // IR code 0x1B (27 decimal) for power on/off
     if (irCode == 0x1B) {
-      standbyState = !standbyState;
       if (standbyState) {
-        enterStandby();
+        tryExitStandby();
       } else {
-        exitStandby();
+        enterStandby();
       }
       delay(200); // Debounce
     }
@@ -4964,11 +5167,16 @@ void loop() {
     IrReceiver.resume();
   }
 
-  // In standby: actualizam ceasul si verificam butonul MODE pentru trezire
+  // In standby: ceas + scan I2C + buton MODE (doar daca toate chip-urile sunt pe bus)
   if (standbyState) {
-    fmRadio.handleButtons();  // citeste MCP; MODE (PB5) apeleaza exitStandby()
+    fmRadio.handleButtons();  // MODE (PB5) -> tryExitStandby()
     static unsigned long lastStandbyUpdate = 0;
+    static unsigned long lastStandbyI2cScan = 0;
     unsigned long nowMs = millis();
+    if (nowMs - lastStandbyI2cScan >= 2000UL) {
+      refreshI2cPresence();
+      lastStandbyI2cScan = nowMs;
+    }
     if (nowMs - lastStandbyUpdate >= 500) {
       showtimestandBy();
       lastStandbyUpdate = nowMs;
@@ -6070,7 +6278,6 @@ void handlePower() {
     if (state == "on") {
       // Respond immediately, perform heavy work in main loop
       if (standbyState) {
-        standbyState = false;
         powerOnPending = true;
       }
       webBeginJsonStream(server);
@@ -6101,6 +6308,11 @@ void handlePowerState() {
 // Web API v2 (non-blocking, per-source)
 // --------------------------------------------------------------------------------------------------
 
+static void handleApiV2Ping() {
+  webHeadersNoCacheClose(server);
+  server.send(200, "text/plain", "ok");
+}
+
 static void handleApiV2State() {
   if (webStatusBusy) {
     webSendText(server, 503, "busy");
@@ -6119,7 +6331,6 @@ static void handleApiV2Power() {
   String state = server.arg("state");
   if (state == "on") {
     if (standbyState) {
-      standbyState = false;
       powerOnPending = true;
     }
     webSendStateV2(server);
@@ -6184,9 +6395,15 @@ static void handleApiV2Source() {
   fmRadio.sursa = s;
   fmRadio.sursaVeche = fmRadio.sursa;
   fmRadio.lastSourceChangeMs = millis();
+  pcdMode = false;
+  if (s == 4) pcAnalogUi = true;
+  else pcAnalogUi = false;
   if (s == 3) {
     rpiBridgeArmed = true;
+    rpiForceGetAtMs = millis() + 80UL;
   }
+  // Load per-source EQ/gain from NVS before save — otherwise old source values overwrite the new slot.
+  fmRadio.loadEqualizer();
   audioApplyPending = true;
   audioApplyAt = millis();
   uiRefreshPending = true;
@@ -6217,7 +6434,10 @@ static void handleApiV2Eq() {
     int balance = constrain(server.arg("balance").toInt(), -15, 15);
     if (Balance != balance) { Balance = balance; changed = true; }
   }
-  if (changed) eqApplyPending = true;
+  if (changed) {
+    eqApplyPending = true;
+    fmRadio.saveSettings();
+  }
   webSendStateV2(server);
 }
 
@@ -6433,11 +6653,12 @@ void handleSource() {
       // it will treat it as a "physical change" even with no buttons pressed and will force `pcdMode=false`.
       fmRadio.sursaVeche = fmRadio.sursa;
       fmRadio.lastSourceChangeMs = millis();
-      // Defer NVS EQ load + I2C apply to main loop to keep HTTP responsive
+      if (s == 3) {
+        rpiForceGetAtMs = millis() + 80UL;
+      }
+      fmRadio.loadEqualizer();
       audioApplyPending = true;
       audioApplyAt = millis();
-      // Serial.print("[WEB SRC] fmRadio.sursa is now ");
-      // Serial.println(fmRadio.sursa);
       uiRefreshPending = true;
       fmRadio.saveSettings();
       webBeginJsonStream(server);
@@ -6783,6 +7004,14 @@ bool detectSI4703() {
   return (Wire.endTransmission() == 0);
 }
 
+void initI2CBus() {
+  Wire.begin(RADIO_SDAPIN, RADIO_SCLPIN);
+#if defined(ARDUINO_ARCH_ESP32)
+  Wire.setTimeOut(25);
+#endif
+  Wire.setClock(100000);
+}
+
 // Attempt to recover a stuck I2C bus by toggling SCL when SDA is held LOW.
 void i2cBusRecover() {
   // Release I2C first
@@ -6802,7 +7031,7 @@ void i2cBusRecover() {
     }
   }
   // Re-init I2C
-  Wire.begin(RADIO_SDAPIN, RADIO_SCLPIN);
+  initI2CBus();
   delay(2);
 }
 
@@ -6841,11 +7070,12 @@ bool reinitSI4703() {
   // Verify presence
   si4703Powered = detectSI4703();
   if (!si4703Powered) {
-    // Serial.println("[SI4703] Not detected after reset; skipping radio init.");
     return false;
   }
-  // Re-run library init/config
-  fmRadio.initRadio();
+  si4703Powered = fmRadio.initRadio();
+  if (!si4703Powered) {
+    return false;
+  }
   fmRadio.radio.setFrequency(fmRadio.currentFrequency * 100);
   fmRadio.radio.setVolume(fmRadio.currentVolume);
   fmRadio.radio.attachReceiveRDS(FMRadioController::RDS_process);
@@ -6853,30 +7083,76 @@ bool reinitSI4703() {
   return true;
 }
 
-// I2C scanner function
+static void bootEnterStandbyAtEnd() {
+  refreshI2cPresence();
+  if (!cachedSi47Ok) {
+    resetSI4703Hardware();
+    delay(40);
+    refreshI2cPresence();
+  }
+
+  // Re-init SPI + TFT after WiFi/OTA/tasks — otherwise standby screen stays blank.
+  SPI.begin();
+  fmRadio.initDisplay();
+  fmRadio.ts.begin();
+  fmRadio.utilMode = false;
+  bootUiReadyMs = millis();
+  forceFullTimeRedraw = true;
+  standbyFullRedrawPending = true;
+
+  enterStandby(true);
+  showtimestandBy();
+  Serial.println("[BOOT] Standby screen painted");
+
+  Serial.print("[BOOT] Standby — I2C complete=");
+  Serial.println(i2cAllDevicesPresent ? "yes" : "no");
+  if (!i2cAllDevicesPresent) {
+    Serial.print("[BOOT] Missing: ");
+    if (!cachedTdaOk) Serial.print("TDA7439 ");
+    if (!cachedMcpOk) Serial.print("MCP ");
+    if (!cachedRtcOk) Serial.print("RTC ");
+    if (!cachedSi47Ok) Serial.print("SI4703 ");
+    Serial.println();
+  }
+
+#if !PC_ONLY_FOOBAR
+  setRpiUartEnabled(true);
+  if (rpiUartEnabled) {
+    rpiForceGetAtMs = millis() + 120UL;
+  }
+#endif
+}
+
+// I2C scanner — quick probe at boot (full 1..126 scan can take many seconds on an empty bus).
 void scanI2CBus() {
-  Serial.println("\n[I2C SCAN] Scanning for I2C devices...");
+  static const uint8_t kAddrs[] = {
+    0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, // MCP23017
+    0x44,                                           // TDA7439
+    0x68,                                           // DS3231 RTC
+    SI4703_ADDR                                     // SI4703
+  };
+  Serial.println("[I2C SCAN] Probing known addresses...");
   byte count = 0;
-  for (byte address = 1; address < 127; address++) {
+  for (size_t i = 0; i < sizeof(kAddrs); i++) {
+    const uint8_t address = kAddrs[i];
     Wire.beginTransmission(address);
-    byte error = Wire.endTransmission();
+    const byte error = Wire.endTransmission();
     if (error == 0) {
-      Serial.print("[I2C SCAN] Device found at address 0x");
-      if (address < 16) Serial.print("0");
+      Serial.print("[I2C SCAN] 0x");
+      if (address < 16) Serial.print('0');
       Serial.print(address, HEX);
-      Serial.print(" (dec: ");
-      Serial.print(address);
-      Serial.print(")");
-      if (address == 0x44) Serial.print(" <== TDA7439");
-      if (address == 0x10) Serial.print(" <== SI4703");
+      if (address == 0x44) Serial.print(" TDA7439");
+      else if (address == SI4703_ADDR) Serial.print(" SI4703");
+      else if (address == 0x68) Serial.print(" RTC");
+      else if (address >= 0x20 && address <= 0x27) Serial.print(" MCP23017");
       Serial.println();
       count++;
     }
   }
   if (count == 0) {
-    Serial.println("[I2C SCAN] No I2C devices found.");
+    Serial.println("[I2C SCAN] No known devices — boot continues.");
   } else {
-    Serial.print("[I2C SCAN] Done. Devices found: ");
+    Serial.print("[I2C SCAN] Found ");
     Serial.println(count);
   }
 }
@@ -6952,6 +7228,12 @@ void setTDA7439InputForSource(int sursa) {
     i2sPinLevelHigh = PC_DIGITAL_STATUS_AMANERO_LEVEL_HIGH ? wantAmaneroI2s : !wantAmaneroI2s;
     digitalWrite(PC_DIGITAL_STATUS_PIN, i2sPinLevelHigh ? HIGH : LOW);
   }
+  if (!tda7439Present) {
+    if (Serial.availableForWrite() >= 80) {
+      Serial.printf("[TDA+I2S] sursa=%d mux only (TDA absent)\n", sursa);
+    }
+    return;
+  }
   tda7439.setInput(tdaInput);
   noteTdaWrite("input", tdaInput, -1);
 
@@ -6984,16 +7266,10 @@ void applyTDA7439SettingsForCurrentSource() {
   // #region agent log: H9 measure TDA7439 apply cost (includes deliberate delays)
   uint32_t applyT0 = micros();
   // #endregion
-  Wire.beginTransmission(0x44);
-  byte error = Wire.endTransmission();
-  if (error != 0) {
-    // if (Serial.availableForWrite() >= 64) {
-    //   Serial.print("[TDA7439] Apply settings error: ");
-    //   Serial.println(error);
-    // }
+  setTDA7439InputForSource(fmRadio.sursa);
+  if (!tda7439Present) {
     return;
   }
-  setTDA7439InputForSource(fmRadio.sursa);
   delay(2);
   // Apply gain first, then tone, then volume
   int tdaGain = (Gain + 45) / 3; // 0..15
