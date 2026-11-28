@@ -35,8 +35,11 @@ VU_INTEGRATION_S = 0.3    # abs mode: averaging time constant for the bar (class
 # recent loudness, normalized by its recent variation, so every track "dances".
 AUTO_BAR_TAU_S = 0.025    # bar smoothing (fast, lively; the ESP adds gravity on the way down)
 AUTO_REF_TAU_S = 2.5      # how fast the reference loudness / variation follow the track
-AUTO_CENTER = 0.4         # where the reference loudness sits on the bar (0..1); bars sat too high at 0.5
-AUTO_SPAN_DEV = 1.7       # bar range = this many "typical deviations" (smaller = more movement)
+# Tuned offline on 12 s of live music (2026-11-28): 0.4/1.7 sat in red 24% of the time;
+# 0.35/2.5 + knee 0.7 -> median at half height, 90% of the time below segment 16/22, red ~3%.
+AUTO_CENTER = 0.35        # where the reference loudness sits on the bar (0..1)
+AUTO_SPAN_DEV = 2.5       # bar range = this many "typical deviations" (smaller = more movement)
+AUTO_KNEE = 0.7           # above this height the bar is soft-compressed (tanh), like a needle near full scale
 AUTO_MIN_DEV_DB = 0.75    # floor for the deviation, so near-constant signals don't explode
 SAMPLE_HZ = 100.0         # meter sampling rate (packets are sent at --vu-fps)
 SILENCE_PEAK = 0.0005     # below this (~ -66 dBFS) we treat the output as silent
@@ -80,7 +83,10 @@ class AutoScale:
         if self.ref is None:
             return 0.0
         span = AUTO_SPAN_DEV * max(self.dev, AUTO_MIN_DEV_DB)
-        return AUTO_CENTER + (db - self.ref) / span
+        v = AUTO_CENTER + (db - self.ref) / span
+        if v > AUTO_KNEE:  # soft knee: approaching the top gets progressively harder
+            v = AUTO_KNEE + (1.0 - AUTO_KNEE) * math.tanh((v - AUTO_KNEE) / (1.0 - AUTO_KNEE))
+        return v
 
 
 def _pos_to_byte(v: float) -> int:
