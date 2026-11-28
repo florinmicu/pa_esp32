@@ -108,6 +108,7 @@ bool sendPcCommand(const char *cmd);
 void pollPcBridge();
 void processPcStatLine(const char *line);
 void updatePcNowPlayingUi(bool forceRedraw);
+void updatePcArtistTicker(bool forceRedraw);
 void vuBegin();
 void vuTick();
 void vuInvalidate();
@@ -3756,7 +3757,11 @@ void updatePcNowPlayingUi(bool forceRedraw) {
   // which Moode UART traffic could overwrite while on PCD).
   updateRpiTitleTicker(forceRedraw);
 
-  // Artist line (same band as RPi)
+  // Artist line (same band as RPi). On PCD it scrolls when longer than the space left of the VU.
+  if (fmRadio.sursa == 5) {
+    updatePcArtistTicker(forceRedraw);
+    return;
+  }
   fmRadio.tft.fillRect(0, 123, textW, 20, ST77XX_BLACK);
   fmRadio.tft.setTextSize(2);
   fmRadio.tft.setTextColor(ST77XX_WHITE);
@@ -3766,6 +3771,72 @@ void updatePcNowPlayingUi(bool forceRedraw) {
     fmtShorten(pcArtistBuf, textW / 12, artistDisp, sizeof(artistDisp));  // size-2 font: 12 px/char
     fmRadio.tft.print(artistDisp);
   }
+}
+
+// Generic one-line text ticker: shows `text` in a window of `windowLen` chars; scrolls one
+// char every TICKER_STEP_MS when it is longer. Returns true when `view` must be (re)drawn.
+#define TICKER_STEP_MS 300UL
+struct TextTicker {
+  char base[96] = "";
+  char scroll[110] = "";
+  size_t period = 0;
+  size_t idx = 0;
+  unsigned long lastMs = 0;
+  // Member (not a free function) so the Arduino prototype generator can't hoist it above the struct.
+  bool step(const char *text, size_t windowLen, bool force, char *view, size_t viewCap);
+};
+
+bool TextTicker::step(const char *text, size_t windowLen, bool force, char *view, size_t viewCap) {
+  TextTicker &t = *this;
+  if (windowLen + 1 > viewCap) windowLen = viewCap - 1;
+  // Trimmed copy of the input ("-" when empty).
+  char cur[sizeof(t.base)];
+  const char *s = text ? text : "";
+  while (*s == ' ' || *s == '\t') s++;
+  strncpy(cur, s, sizeof(cur) - 1);
+  cur[sizeof(cur) - 1] = '\0';
+  size_t n = strlen(cur);
+  while (n > 0 && (cur[n - 1] == ' ' || cur[n - 1] == '\t')) cur[--n] = '\0';
+  if (n == 0) strcpy(cur, "-");
+
+  const bool changed = force || strcmp(cur, t.base) != 0;
+  if (changed) {
+    strcpy(t.base, cur);
+    snprintf(t.scroll, sizeof(t.scroll), "%s   ", t.base);  // gap between repeats
+    t.period = strlen(t.scroll);
+    t.idx = 0;
+    t.lastMs = millis();
+  }
+  const bool isLong = strlen(t.base) > windowLen;
+  if (!isLong) {
+    if (!changed) return false;
+    memset(view, ' ', windowLen);
+    memcpy(view, t.base, strlen(t.base));
+    view[windowLen] = '\0';
+    return true;
+  }
+  const unsigned long now = millis();
+  if (!changed && now - t.lastMs < TICKER_STEP_MS) return false;
+  if (!changed) {
+    t.lastMs = now;
+    t.idx = (t.idx + 1) % t.period;
+  }
+  for (size_t i = 0; i < windowLen; i++) view[i] = t.scroll[(t.idx + i) % t.period];
+  view[windowLen] = '\0';
+  return true;
+}
+
+// PCD artist line: never wider than VU_TEXT_W (keeps clear of the VU column); scrolls if long.
+static TextTicker pcArtistTicker;
+void updatePcArtistTicker(bool forceRedraw) {
+  if (standbyState || fmRadio.utilMode || fmRadio.sursa != 5) return;
+  char view[40];
+  if (!pcArtistTicker.step(pcArtistBuf, VU_TEXT_W / 12, forceRedraw, view, sizeof(view))) return;
+  fmRadio.tft.fillRect(0, 123, VU_TEXT_W, 20, ST77XX_BLACK);
+  fmRadio.tft.setTextSize(2);
+  fmRadio.tft.setTextColor(ST77XX_WHITE);
+  fmRadio.tft.setCursor(0, 125);
+  fmRadio.tft.print(view);
 }
 
 //------------------------------------
@@ -4628,6 +4699,7 @@ static void tickSourceTransitionsAndBridgeIo() {
 
 #if !PC_ONLY_FOOBAR
   updateRpiTitleTicker(false);
+  updatePcArtistTicker(false);
   updateRpiTransportPlayIcon(false);
   updateRpiPlayIndicator(false);
 #endif
@@ -4933,6 +5005,7 @@ void loop() {
     if (havePcCmd) sendPcCommand(cmdLocal);
   }
   updateRpiTitleTicker(false);
+  updatePcArtistTicker(false);
   updateRpiTransportPlayIcon(false);
   updateRpiPlayIndicator(false);
   updatePcPlayIndicator(false);
