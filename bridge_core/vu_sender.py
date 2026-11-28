@@ -28,7 +28,16 @@ import time
 # Tunable without reflashing the ESP: --vu-floor-db / --vu-top-db.
 VU_FLOOR_DB = -30.0
 VU_TOP_DB = 3.0
-VU_INTEGRATION_S = 0.3    # averaging time constant for the bar (classic VU ~300 ms)
+VU_INTEGRATION_S = 0.3    # abs mode: averaging time constant for the bar (classic VU ~300 ms)
+
+# auto mode (default): scale follows the music. Heavily compressed tracks vary only ~3 dB,
+# which barely moves a fixed dB scale; here the bar shows the level RELATIVE to the track's
+# recent loudness, normalized by its recent variation, so every track "dances".
+AUTO_BAR_TAU_S = 0.06     # bar smoothing (fast, lively)
+AUTO_REF_TAU_S = 2.5      # how fast the reference loudness / variation follow the track
+AUTO_CENTER = 0.45        # where the reference loudness sits on the bar (0..1); tuned on live music
+AUTO_SPAN_DEV = 2.0       # bar range = this many "typical deviations" (smaller = more movement)
+AUTO_MIN_DEV_DB = 0.75    # floor for the deviation, so near-constant signals don't explode
 SAMPLE_HZ = 100.0         # meter sampling rate (packets are sent at --vu-fps)
 SILENCE_PEAK = 0.0005     # below this (~ -66 dBFS) we treat the output as silent
 TAIL_S = 1.0              # keep sending zeros this long after the signal stops
@@ -48,12 +57,45 @@ def level_to_byte(p: float, floor_db: float = VU_FLOOR_DB, top_db: float = VU_TO
 peak_to_byte = level_to_byte
 
 
-def _run(host: str, port: int, fps: float, verbose: bool, floor_db: float, top_db: float) -> None:
+def _db(p: float) -> float:
+    return -120.0 if p <= 1e-6 else 20.0 * math.log10(min(p, 1.0))
+
+
+class AutoScale:
+    """Maps dB levels to 0..1 relative to the track's recent loudness and variation."""
+
+    def __init__(self, update_hz: float) -> None:
+        self.k = 1.0 - math.exp(-1.0 / (update_hz * AUTO_REF_TAU_S))
+        self.ref = None  # type: float | None
+        self.dev = 3.0
+
+    def update(self, db: float) -> None:
+        if self.ref is None:
+            self.ref = db
+            return
+        self.ref += self.k * (db - self.ref)
+        self.dev += self.k * (abs(db - self.ref) - self.dev)
+
+    def pos(self, db: float) -> float:
+        if self.ref is None:
+            return 0.0
+        span = AUTO_SPAN_DEV * max(self.dev, AUTO_MIN_DEV_DB)
+        return AUTO_CENTER + (db - self.ref) / span
+
+
+def _pos_to_byte(v: float) -> int:
+    return max(0, min(255, int(round(v * 255))))
+
+
+def _run(host: str, port: int, fps: float, verbose: bool, floor_db: float, top_db: float, mode: str = "auto") -> None:
     from bridge_core.win_peak_meter import WinPeakMeter  # import here: COM init must happen on this thread
 
     send_period = 1.0 / max(1.0, fps)
     sample_period = 1.0 / SAMPLE_HZ
-    alpha = 1.0 - math.exp(-sample_period / VU_INTEGRATION_S)  # EMA coefficient for the mean square
+    alpha = 1.0 - math.exp(-sample_period / VU_INTEGRATION_S)  # abs mode: EMA of the mean square
+    a_bar = 1.0 - math.exp(-sample_period / AUTO_BAR_TAU_S)      # auto mode: fast bar smoothing
+    auto = AutoScale(max(1.0, fps))
+    fast = [0.0, 0.0]
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     addr = None
@@ -85,17 +127,27 @@ def _run(host: str, port: int, fps: float, verbose: bool, floor_db: float, top_d
             for ch in (0, 1):
                 v = levels[ch]
                 ms[ch] += alpha * (v * v - ms[ch])
+                fast[ch] += a_bar * (v - fast[ch])
                 if v > pk[ch]:
                     pk[ch] = v
-            if max(levels) > SILENCE_PEAK:
+            signal = max(levels) > SILENCE_PEAK
+            if signal:
                 last_signal = t0
 
             if t0 - last_send >= send_period:
                 last_send = t0
                 if t0 - last_signal <= TAIL_S:
-                    avg = [math.sqrt(m) for m in ms]
-                    b = lambda x: level_to_byte(x, floor_db, top_db)  # noqa: E731
-                    sock.sendto(b"VU2" + bytes((b(avg[0]), b(avg[1]), b(pk[0]), b(pk[1]))), addr)
+                    if mode == "abs":
+                        avg = [math.sqrt(m) for m in ms]
+                        b = lambda x: level_to_byte(x, floor_db, top_db)  # noqa: E731
+                        payload = (b(avg[0]), b(avg[1]), b(pk[0]), b(pk[1]))
+                    else:
+                        if signal:  # don't let silence drag the reference down
+                            auto.update(_db(max(fast)))
+                        bars = [0 if fast[c] <= SILENCE_PEAK else _pos_to_byte(auto.pos(_db(fast[c]))) for c in (0, 1)]
+                        peaks = [0 if pk[c] <= SILENCE_PEAK else _pos_to_byte(auto.pos(_db(pk[c]))) for c in (0, 1)]
+                        payload = (bars[0], bars[1], peaks[0], peaks[1])
+                    sock.sendto(b"VU2" + bytes(payload), addr)
                 pk = [0.0, 0.0]
         except Exception as e:  # noqa: BLE001 — keep the bridge alive whatever happens here
             if verbose:
@@ -115,9 +167,10 @@ def _run(host: str, port: int, fps: float, verbose: bool, floor_db: float, top_d
 
 
 def start_vu_sender(host: str, port: int, fps: float = 30.0, verbose: bool = False,
-                    floor_db: float = VU_FLOOR_DB, top_db: float = VU_TOP_DB) -> threading.Thread:
+                    floor_db: float = VU_FLOOR_DB, top_db: float = VU_TOP_DB, mode: str = "auto") -> threading.Thread:
     if top_db <= floor_db:
         floor_db, top_db = VU_FLOOR_DB, VU_TOP_DB
-    t = threading.Thread(target=_run, args=(host, port, fps, verbose, floor_db, top_db), name="vu-sender", daemon=True)
+    mode = mode if mode in ("auto", "abs") else "auto"
+    t = threading.Thread(target=_run, args=(host, port, fps, verbose, floor_db, top_db, mode), name="vu-sender", daemon=True)
     t.start()
     return t
