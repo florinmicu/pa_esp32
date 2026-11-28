@@ -43,7 +43,10 @@ Stadiul proiectului, ce urmează și întrebările deschise. Se actualizează la
 | `17e8ad5` | Sketch redenumit `control_statie.ino` (și folderul `control_statie`) |
 | `7c5bd58` | Standby/Util: iconița de transport nu mai șterge ziua/data și butoanele „−” |
 
-**Versiune stabilă:** tag `stable-2026-11-28` (commit `6677062`). Binarele ei sunt în `backup-firmware/stable-2026-11-28/`.
+**Versiune stabilă curentă:** tag `stable-2026-11-28-vu` (commit `d42268d`, branch `feature/vu-meter`): VU meter + reparații PCD.
+Binarele ei sunt în `backup-firmware/stable-2026-11-28-vu/`; restaurarea e la fel ca mai jos, din acel folder.
+
+**Versiune stabilă anterioară:** tag `stable-2026-11-28` (commit `6677062`), fără VU. Binarele ei sunt în `backup-firmware/stable-2026-11-28/`.
 Ca să revii la ea în cod: `git switch --detach stable-2026-11-28`.
 Ca s-o pui direct pe placă, fără compilare (din folderul `backup-firmware\stable-2026-11-28`):
 `esptool --chip esp32 --port COM7 --baud 921600 write_flash 0x1000 control_statie.ino.bootloader.bin 0x8000 control_statie.ino.partitions.bin 0xe000 boot_app0.bin 0x10000 control_statie.ino.bin`
