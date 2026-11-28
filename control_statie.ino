@@ -50,7 +50,7 @@
 // 1 = PC /state polling in FreeRTOS task (recommended; avoids long HTTP in loop contending with WebServer WiFi).
 // 0 = poll from main loop via tickSourceTransitionsAndBridgeIo() (debug only; can add multi-second /api/v2 lag).
 #ifndef ENABLE_PC_BRIDGE_POLLING
-#define ENABLE_PC_BRIDGE_POLLING 0
+#define ENABLE_PC_BRIDGE_POLLING 1  // task-based: blocking HTTP in loop() froze the UI/VU ~1x/s
 #endif
 
 // USB Serial: la runtime, printf-urile pot bloca loop-ul dacă bufferul e plin și încetinesc Web UI-ul.
@@ -494,6 +494,10 @@ static volatile uint32_t webTaskLastUs = 0;
 static volatile uint32_t webTaskMaxUs = 0;
 static volatile uint32_t webTaskLoops = 0;
 static volatile uint32_t webTaskLastMs = 0;
+// VU diagnostics: packets received, and the longest gap between two vuTick() calls (= longest
+// main-loop stall the VU suffered) since the last /api/v2/state read (reset on read).
+static volatile uint32_t vuDiagPackets = 0;
+static volatile uint32_t vuDiagMaxGapMs = 0;
 
 static TaskHandle_t webServerTaskHandle = nullptr;
 static void webServerTask(void *param) {
@@ -751,13 +755,17 @@ static void pcBridgeTask(void *param) {
 #define VU_TEXT_W          TRANSPORT_BTN2_X_MAX          // PCD text rows must stay left of the VU column
 #define VU_SEGMENTS        22                            // segments per bar (6 px each: 5 lit + 1 gap)
 #define VU_SEG_PITCH       6
-#define VU_RED_SEGS        3                             // top segments drawn red   (~ -6..0 dBFS)
-#define VU_YELLOW_SEGS     5                             // next ones drawn yellow
+// Look (purely decorative meter): colors are a gradient green -> yellow -> orange -> red
+// computed per segment; unlit segments are a very dark tint of their color.
+#define VU_UNLIT_SHIFT     3                             // unlit = lit color >> this (1/8 brightness)
 #define VU_TIMEOUT_MS      500                           // no packet for this long => bars fall to 0
-#define VU_FRAME_MS        33                            // max ~30 redraws/s
-#define VU_RELEASE_MS      35                            // bar falls 1 segment per this interval
-#define VU_PEAK_HOLD_MS    700                           // peak marker holds, then falls
-#define VU_PEAK_FALL_MS    80
+#define VU_FRAME_MS        20                            // max ~50 redraws/s (incremental, cheap)
+#define VU_FALL_ACCEL      600.0f                        // bar "gravity", segments/s^2 (full drop ~0.25 s)
+#define VU_FALL_V0         25.0f                         // bar initial fall speed, segments/s
+#define VU_PEAK_HOLD_MS    800                           // peak line holds, then falls
+#define VU_PEAK_ACCEL      90.0f                         // peak line gravity, segments/s^2
+#define VU_PEAK_COLOR      ST77XX_WHITE
+#define VU_PEAK_LINE_H     2                             // peak marker = thin line at the top of its segment
 
 #define CUSTOM_GREY 0x7BEF
 #define CUSTOM_LIGHTGREY 0xC618
@@ -2353,6 +2361,9 @@ static void sendStateV2Json(WebServer &srv) {
   w.write("\"webTaskMaxUs\":"); w.writeInt((long)webTaskMaxUs); w.write(",");
   w.write("\"webTaskLoops\":"); w.writeInt((long)webTaskLoops); w.write(",");
   w.write("\"webTaskLastMs\":"); w.writeInt((long)webTaskLastMs); w.write(",");
+  w.write("\"vu\":{\"packets\":"); w.writeInt((long)vuDiagPackets);
+  w.write(",\"maxLoopGapMs\":"); w.writeInt((long)vuDiagMaxGapMs); w.write("},");
+  vuDiagMaxGapMs = 0;
   w.write("\"pc\":{");
   w.write("\"okCount\":"); w.writeInt((long)pcOkCount); w.write(",");
   w.write("\"failCount\":"); w.writeInt((long)pcFailCount); w.write(",");
@@ -3847,7 +3858,8 @@ void updatePcArtistTicker(bool forceRedraw) {
 //------------------------------------
 // VU meter (PCD screen, right column)
 //------------------------------------
-// The PC bridge sends b"VU1" + L + R at ~30 Hz (0..255 on a -48..0 dBFS scale, see vu_sender.py).
+// The PC bridge sends b"VU2" + barL + barR + peakL + peakR at ~30 Hz, each 0..255 = bar height
+// (scaling is done on the PC, see bridge_core/vu_sender.py). Purely decorative: tuned to look good.
 // Drawing is incremental: only segments whose state changed are repainted, at most every
 // VU_FRAME_MS, so the meter never blocks the UI or floods SPI.
 static WiFiUDP vuUdp;
@@ -3855,11 +3867,14 @@ static bool vuUdpStarted = false;
 static uint8_t vuTarget[2] = { 0, 0 };          // last received average level per channel (0..255) -> bar
 static uint8_t vuPeakIn[2] = { 0, 0 };          // last received peak per channel (0..255) -> peak marker
 static unsigned long vuLastPacketMs = 0;
-static int vuLit[2] = { 0, 0 };                 // segments currently lit (after attack/release)
-static int vuPeak[2] = { 0, 0 };                // peak-hold segment (1-based, 0 = none)
+static int vuLit[2] = { 0, 0 };                 // segments currently lit (after attack/fall)
+static int vuPeak[2] = { 0, 0 };                // peak-line segment (1-based, 0 = none)
+static float vuLevelF[2] = { 0, 0 };            // bar height in segments (float, for smooth gravity)
+static float vuFallV[2] = { 0, 0 };             // bar fall speed, segments/s
+static float vuPeakF[2] = { 0, 0 };             // peak line height in segments (float)
+static float vuPeakV[2] = { 0, 0 };             // peak fall speed
 static unsigned long vuPeakSinceMs[2] = { 0, 0 };
-static unsigned long vuLastReleaseMs[2] = { 0, 0 };
-static unsigned long vuLastPeakFallMs[2] = { 0, 0 };
+static unsigned long vuLastPhysMs = 0;
 static int vuDrawnLit[2] = { -1, -1 };          // what is on screen (-1 = frame must be redrawn)
 static int vuDrawnPeak[2] = { -1, -1 };
 static bool vuWasActive = false;
@@ -3889,17 +3904,39 @@ static inline int vuBarW() {
   return (VU_X1 - VU_X0 + 1 - 12) / 2;
 }
 
-// Segment i (1 = bottom .. VU_SEGMENTS = top).
-static uint16_t vuSegColor(int i, bool lit) {
-  const bool red = i > VU_SEGMENTS - VU_RED_SEGS;
-  const bool yellow = !red && i > VU_SEGMENTS - VU_RED_SEGS - VU_YELLOW_SEGS;
-  if (lit) return red ? ST77XX_RED : (yellow ? ST77XX_YELLOW : ST77XX_GREEN);
-  return red ? 0x3000 : (yellow ? 0x3180 : 0x0180);  // dim versions for unlit segments
+static inline uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
+  return (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
 }
 
-static void vuDrawSeg(int ch, int i, bool lit) {
+// Segment i (1 = bottom .. VU_SEGMENTS = top): gradient green -> yellow (65%) -> orange -> red (top).
+static uint16_t vuSegColor(int i, bool lit) {
+  const float t = (float)(i - 1) / (float)(VU_SEGMENTS - 1);  // 0 bottom .. 1 top
+  uint8_t r, g;
+  if (t < 0.65f) {            // green -> yellow
+    r = (uint8_t)(255.0f * (t / 0.65f));
+    g = 255;
+  } else {                    // yellow -> red
+    r = 255;
+    g = (uint8_t)(255.0f * (1.0f - (t - 0.65f) / 0.35f));
+  }
+  if (!lit) {
+    r >>= VU_UNLIT_SHIFT;
+    g >>= VU_UNLIT_SHIFT;
+  }
+  return rgb565(r, g, 0);
+}
+
+// state: 0 = off, 1 = lit (part of the bar), 2 = peak line (off segment with a white line on top)
+static void vuDrawSeg(int ch, int i, int state) {
+  const int x = vuBarX(ch), w = vuBarW();
   const int y = VU_Y1 - i * VU_SEG_PITCH + 1;   // 5 px segment + 1 px gap
-  fmRadio.tft.fillRect(vuBarX(ch), y, vuBarW(), VU_SEG_PITCH - 1, vuSegColor(i, lit));
+  const int h = VU_SEG_PITCH - 1;
+  if (state == 2) {
+    fmRadio.tft.fillRect(x, y, w, VU_PEAK_LINE_H, VU_PEAK_COLOR);
+    fmRadio.tft.fillRect(x, y + VU_PEAK_LINE_H, w, h - VU_PEAK_LINE_H, vuSegColor(i, false));
+  } else {
+    fmRadio.tft.fillRect(x, y, w, h, vuSegColor(i, state == 1));
+  }
 }
 
 static bool vuScreenActive() {
@@ -3907,6 +3944,12 @@ static bool vuScreenActive() {
 }
 
 void vuTick() {
+  {
+    static unsigned long lastCallMs = 0;
+    const unsigned long t = millis();
+    if (lastCallMs != 0 && t - lastCallMs > vuDiagMaxGapMs) vuDiagMaxGapMs = t - lastCallMs;
+    lastCallMs = t;
+  }
   // 1) Drain all pending packets; keep only the newest levels.
   if (vuUdpStarted) {
     int len;
@@ -3922,6 +3965,7 @@ void vuTick() {
         vuPeakIn[1] = v2 ? buf[6] : buf[4];
         vuLastPacketMs = millis();
         vuPacketCount++;
+        vuDiagPackets++;
       }
     }
   }
@@ -3941,41 +3985,51 @@ void vuTick() {
   vuLastFrameMs = now;
 
   const bool stale = (now - vuLastPacketMs) > VU_TIMEOUT_MS;
-  for (int ch = 0; ch < 2; ch++) {
-    // 2) Level -> segments, fast attack, slow release.
-    const int target = stale ? 0 : (vuTarget[ch] * VU_SEGMENTS + 127) / 255;
-    if (target >= vuLit[ch]) {
-      vuLit[ch] = target;
-      vuLastReleaseMs[ch] = now;
-    } else if (now - vuLastReleaseMs[ch] >= VU_RELEASE_MS) {
-      vuLit[ch]--;
-      vuLastReleaseMs[ch] = now;
-    }
-    // 3) Peak hold (from the separate peak level, never below the bar), then slow fall.
-    const int peakTarget = max(vuLit[ch], stale ? 0 : (vuPeakIn[ch] * VU_SEGMENTS + 127) / 255);
-    if (peakTarget >= vuPeak[ch]) {
-      vuPeak[ch] = peakTarget;
-      vuPeakSinceMs[ch] = now;
-      vuLastPeakFallMs[ch] = now;
-    } else if (now - vuPeakSinceMs[ch] >= VU_PEAK_HOLD_MS && now - vuLastPeakFallMs[ch] >= VU_PEAK_FALL_MS) {
-      vuPeak[ch]--;
-      vuLastPeakFallMs[ch] = now;
-    }
+  float dt = (vuLastPhysMs == 0) ? 0.0f : (now - vuLastPhysMs) / 1000.0f;
+  if (dt > 0.1f) dt = 0.1f;  // after a long UI block, don't teleport
+  vuLastPhysMs = now;
 
-    // 4) Repaint only what changed. Segment i is lit if it is part of the bar or is the peak marker.
-    auto isLit = [&](int i) { return i <= vuLit[ch] || i == vuPeak[ch]; };
+  for (int ch = 0; ch < 2; ch++) {
+    // 2) Bar: instant attack, falls with "gravity" (slow start, accelerating) — looks like real LED meters.
+    const float target = stale ? 0.0f : vuTarget[ch] * (float)VU_SEGMENTS / 255.0f;
+    if (target >= vuLevelF[ch]) {
+      vuLevelF[ch] = target;
+      vuFallV[ch] = VU_FALL_V0;
+    } else {
+      vuFallV[ch] += VU_FALL_ACCEL * dt;
+      vuLevelF[ch] -= vuFallV[ch] * dt;
+      if (vuLevelF[ch] < target) vuLevelF[ch] = target;
+    }
+    vuLit[ch] = (int)(vuLevelF[ch] + 0.5f);
+
+    // 3) Peak line: jumps up, holds VU_PEAK_HOLD_MS, then falls with its own gravity; never below the bar.
+    const float peakTarget = max(vuLevelF[ch], stale ? 0.0f : vuPeakIn[ch] * (float)VU_SEGMENTS / 255.0f);
+    if (peakTarget >= vuPeakF[ch]) {
+      vuPeakF[ch] = peakTarget;
+      vuPeakV[ch] = 0.0f;
+      vuPeakSinceMs[ch] = now;
+    } else if (now - vuPeakSinceMs[ch] >= VU_PEAK_HOLD_MS) {
+      vuPeakV[ch] += VU_PEAK_ACCEL * dt;
+      vuPeakF[ch] -= vuPeakV[ch] * dt;
+      if (vuPeakF[ch] < vuLevelF[ch]) vuPeakF[ch] = vuLevelF[ch];
+    }
+    vuPeak[ch] = (int)(vuPeakF[ch] + 0.5f);
+    if (vuPeak[ch] > VU_SEGMENTS) vuPeak[ch] = VU_SEGMENTS;
+
+    // 4) Repaint only what changed. The peak line shows only when it is above the bar.
+    auto segState = [&](int i) { return i <= vuLit[ch] ? 1 : ((i == vuPeak[ch] && vuPeak[ch] > vuLit[ch]) ? 2 : 0); };
     if (vuDrawnLit[ch] < 0) {
-      for (int i = 1; i <= VU_SEGMENTS; i++) vuDrawSeg(ch, i, isLit(i));
+      for (int i = 1; i <= VU_SEGMENTS; i++) vuDrawSeg(ch, i, segState(i));
     } else {
       // Bar range that changed...
       const int lo = min(vuDrawnLit[ch], vuLit[ch]) + 1;
       const int hi = max(vuDrawnLit[ch], vuLit[ch]);
-      for (int i = lo; i <= hi; i++) vuDrawSeg(ch, i, isLit(i));
-      // ...plus the old and new peak marker segments, if outside that range.
+      for (int i = lo; i <= hi; i++) vuDrawSeg(ch, i, segState(i));
+      // ...plus the old and new peak segments, if outside that range.
       const int oldPeak = vuDrawnPeak[ch];
       if (oldPeak != vuPeak[ch]) {
-        if (oldPeak >= 1 && (oldPeak < lo || oldPeak > hi)) vuDrawSeg(ch, oldPeak, isLit(oldPeak));
-        if (vuPeak[ch] >= 1 && (vuPeak[ch] < lo || vuPeak[ch] > hi)) vuDrawSeg(ch, vuPeak[ch], true);
+        if (oldPeak >= 1 && (oldPeak < lo || oldPeak > hi)) vuDrawSeg(ch, oldPeak, segState(oldPeak));
+        if (vuPeak[ch] >= 1 && (vuPeak[ch] < lo || vuPeak[ch] > hi)) vuDrawSeg(ch, vuPeak[ch], segState(vuPeak[ch]));
       }
     }
     vuDrawnLit[ch] = vuLit[ch];

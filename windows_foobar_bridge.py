@@ -349,7 +349,7 @@ def main() -> int:
     # VU meter: PC output peak levels -> ESP over UDP (see bridge_core/vu_sender.py).
     p.add_argument("--vu-host", default="192.168.7.213", help="ESP address for VU packets (default: 192.168.7.213)")
     p.add_argument("--vu-port", type=int, default=4210, help="ESP UDP port for VU packets (default: 4210)")
-    p.add_argument("--vu-fps", type=float, default=30.0, help="VU packets per second (default: 30)")
+    p.add_argument("--vu-fps", type=float, default=40.0, help="VU packets per second (default: 40)")
     p.add_argument("--vu-mode", choices=("auto", "abs"), default="auto",
                    help="auto = scale follows the track (lively on compressed music); abs = fixed dB scale (default: auto)")
     p.add_argument("--vu-floor-db", type=float, default=-30.0, help="abs mode: VU scale bottom in dB (default: -30)")

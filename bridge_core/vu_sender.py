@@ -33,10 +33,10 @@ VU_INTEGRATION_S = 0.3    # abs mode: averaging time constant for the bar (class
 # auto mode (default): scale follows the music. Heavily compressed tracks vary only ~3 dB,
 # which barely moves a fixed dB scale; here the bar shows the level RELATIVE to the track's
 # recent loudness, normalized by its recent variation, so every track "dances".
-AUTO_BAR_TAU_S = 0.06     # bar smoothing (fast, lively)
+AUTO_BAR_TAU_S = 0.025    # bar smoothing (fast, lively; the ESP adds gravity on the way down)
 AUTO_REF_TAU_S = 2.5      # how fast the reference loudness / variation follow the track
-AUTO_CENTER = 0.45        # where the reference loudness sits on the bar (0..1); tuned on live music
-AUTO_SPAN_DEV = 2.0       # bar range = this many "typical deviations" (smaller = more movement)
+AUTO_CENTER = 0.4         # where the reference loudness sits on the bar (0..1); bars sat too high at 0.5
+AUTO_SPAN_DEV = 1.7       # bar range = this many "typical deviations" (smaller = more movement)
 AUTO_MIN_DEV_DB = 0.75    # floor for the deviation, so near-constant signals don't explode
 SAMPLE_HZ = 100.0         # meter sampling rate (packets are sent at --vu-fps)
 SILENCE_PEAK = 0.0005     # below this (~ -66 dBFS) we treat the output as silent
