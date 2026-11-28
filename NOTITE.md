@@ -52,10 +52,11 @@ Pagina cere starea la 3 s. Măsurat: pagina 0,4–2,3 s, `/api/v2/state` ~66 ms.
 | `17e8ad5` | Sketch redenumit `control_statie.ino` (și folderul `control_statie`) |
 | `7c5bd58` | Standby/Util: iconița de transport nu mai șterge ziua/data și butoanele „−” |
 
-**Versiune stabilă curentă:** tag `stable-2026-11-28-web` (commit `4e19f40`): Web UI fluid + YouTube/aplicații media
-în bridge. Binarele în `backup-firmware/stable-2026-11-28-web/`; restaurarea e la fel ca mai jos, din acel folder.
+**Versiune stabilă curentă:** tag `stable-2026-11-28-badge` (commit `f4cfa21`): badge cu numele sursei pe PCD/RPI.
+Binarele în `backup-firmware/stable-2026-11-28-badge/`; restaurarea e la fel ca mai jos, din acel folder.
 
-**Anterioare:** `stable-2026-11-28-vu` (commit `d42268d`): VU meter + reparații PCD, binare în `backup-firmware/stable-2026-11-28-vu/`.
+**Anterioare:** `stable-2026-11-28-web` (`4e19f40`, Web UI fluid + YouTube), `stable-2026-11-28-vu` (`d42268d`, VU meter).
+Binarele fiecăreia sunt în folderul cu același nume din `backup-firmware/`.
 
 **Versiune stabilă anterioară:** tag `stable-2026-11-28` (commit `6677062`), fără VU. Binarele ei sunt în `backup-firmware/stable-2026-11-28/`.
 Ca să revii la ea în cod: `git switch --detach stable-2026-11-28`.
