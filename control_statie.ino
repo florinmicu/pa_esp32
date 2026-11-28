@@ -2429,80 +2429,86 @@ static void sendStateV2Json(WebServer &srv) {
   w.flush();
 }
 
-void updateRpiTitleTicker(bool forceRedraw) {
-  static char lastBaseTitle[96] = "";
-  static char scrollBuf[200] = ""; // base + separator, doubled in logic (no heap)
-  static size_t scrollPeriod = 0;  // strlen(scrollBuf) after rebuild
-  static size_t scrollIdx = 0;
-  static unsigned long lastTickMs = 0;
-  const unsigned long TITLE_SCROLL_STEP_MS = 300UL;
+// Generic one-line text ticker for long titles/artists, with pauses (continuous scrolling is tiring):
+//   show the start for TICKER_HOLD_START_MS -> scroll one char every TICKER_STEP_MS until the end
+//   is visible -> hold TICKER_HOLD_END_MS -> jump back to the start -> repeat.
+// step() returns true when `view` (windowLen chars + NUL) must be (re)drawn.
+#define TICKER_STEP_MS        250UL
+#define TICKER_HOLD_START_MS  3000UL
+#define TICKER_HOLD_END_MS    2000UL
+struct TextTicker {
+  char base[96] = "";
+  size_t idx = 0;          // first visible char
+  uint8_t phase = 0;       // 0 = hold at start, 1 = scrolling, 2 = hold at end
+  unsigned long phaseMs = 0;
+  unsigned long lastStepMs = 0;
+  // Member (not a free function) so the Arduino prototype generator can't hoist it above the struct.
+  bool step(const char *text, size_t windowLen, bool force, char *view, size_t viewCap);
+};
 
-  // RPI (3) shows the Moode title, PCD (5) the foobar title. PCD shares the row with the VU
-  // column on the right, so its text window is narrower (see VU_TEXT_W).
+bool TextTicker::step(const char *text, size_t windowLen, bool force, char *view, size_t viewCap) {
+  if (windowLen + 1 > viewCap) windowLen = viewCap - 1;
+  // Trimmed copy of the input ("-" when empty).
+  char cur[sizeof(base)];
+  const char *s = text ? text : "";
+  while (*s == ' ' || *s == '\t') s++;
+  strncpy(cur, s, sizeof(cur) - 1);
+  cur[sizeof(cur) - 1] = '\0';
+  size_t n = strlen(cur);
+  while (n > 0 && (cur[n - 1] == ' ' || cur[n - 1] == '\t')) cur[--n] = '\0';
+  if (n == 0) strcpy(cur, "-");
+
+  const unsigned long now = millis();
+  bool redraw = force || strcmp(cur, base) != 0;
+  if (redraw) {
+    strcpy(base, cur);
+    idx = 0;
+    phase = 0;
+    phaseMs = now;
+  }
+  const size_t len = strlen(base);
+  if (len > windowLen) {
+    const size_t lastIdx = len - windowLen;  // end of text just visible
+    if (phase == 0 && now - phaseMs >= TICKER_HOLD_START_MS) {
+      phase = 1;
+      lastStepMs = now - TICKER_STEP_MS;  // first step right away
+    }
+    if (phase == 1 && now - lastStepMs >= TICKER_STEP_MS) {
+      lastStepMs = now;
+      if (idx < lastIdx) idx++;
+      if (idx >= lastIdx) {
+        phase = 2;
+        phaseMs = now;
+      }
+      redraw = true;
+    }
+    if (phase == 2 && now - phaseMs >= TICKER_HOLD_END_MS) {
+      idx = 0;
+      phase = 0;
+      phaseMs = now;
+      redraw = true;
+    }
+  }
+  if (!redraw) return false;
+  memset(view, ' ', windowLen);
+  const size_t vis = (len - idx < windowLen) ? (len - idx) : windowLen;
+  memcpy(view, base + idx, vis);
+  view[windowLen] = '\0';
+  return true;
+}
+
+// Title row (yellow, y 99..123). RPI (3) shows the Moode title, PCD (5) the foobar title.
+// On PCD the row shares space with the VU column, so the window is narrower (VU_TEXT_W).
+static TextTicker titleTicker;
+void updateRpiTitleTicker(bool forceRedraw) {
   if (standbyState || fmRadio.utilMode || (fmRadio.sursa != 3 && fmRadio.sursa != 5)) return;
   const bool onPcd = (fmRadio.sursa == 5);
-  const char *titleSrc = onPcd ? pcTitleBuf : rpiTitleBuf;
-
-  char baseTitle[sizeof(rpiTitleBuf)];
-  strncpy(baseTitle, titleSrc, sizeof(baseTitle) - 1);
-  baseTitle[sizeof(baseTitle) - 1] = '\0';
-  // trim in-place
-  char *b = baseTitle;
-  while (*b == ' ' || *b == '\t') b++;
-  size_t bl = strlen(b);
-  while (bl > 0 && (b[bl - 1] == ' ' || b[bl - 1] == '\t')) bl--;
-  b[bl] = '\0';
-  if (bl == 0) {
-    strcpy(b, "-");
-    bl = 1;
-  }
-
   static bool lastOnPcd = false;
-  const bool titleChanged = forceRedraw || strcmp(b, lastBaseTitle) != 0 || onPcd != lastOnPcd;
+  if (onPcd != lastOnPcd) forceRedraw = true;  // window width changed
   lastOnPcd = onPcd;
-  if (titleChanged) {
-    strncpy(lastBaseTitle, b, sizeof(lastBaseTitle) - 1);
-    lastBaseTitle[sizeof(lastBaseTitle) - 1] = '\0';
-    // Separator must be non-empty so scrolling shows a pause between repeats.
-    snprintf(scrollBuf, sizeof(scrollBuf), "%s  ", lastBaseTitle);
-    scrollPeriod = strlen(scrollBuf);
-    scrollIdx = 0;
-    lastTickMs = 0;
-  }
-
-  // Size-2 font = 12 px per char.
-  const size_t windowLen = onPcd ? (size_t)(VU_TEXT_W / 12) : 30;
-  bool longTitle = (strlen(lastBaseTitle) > windowLen);
-  unsigned long now = millis();
-  if (!longTitle) {
-    // Static title: redraw only when forced or when the title changed.
-    // (Before: a title change from loop() was detected but never drawn.)
-    if (!titleChanged) return;
-  } else {
-    if (!titleChanged) {
-      if (now - lastTickMs < TITLE_SCROLL_STEP_MS) return;
-    }
-    lastTickMs = now;
-  }
-
+  const size_t windowLen = onPcd ? (size_t)(VU_TEXT_W / 12) : 26;  // size-2 font = 12 px/char
   char view[40];
-  memset(view, ' ', sizeof(view));
-  view[windowLen] = '\0';
-
-  if (longTitle) {
-    if (scrollPeriod == 0) return;
-    if (scrollIdx >= scrollPeriod) scrollIdx = 0;
-    for (size_t i = 0; i < windowLen; i++) {
-      view[i] = scrollBuf[(scrollIdx + i) % scrollPeriod];
-    }
-    scrollIdx++;
-  } else {
-    size_t n = strlen(lastBaseTitle);
-    if (n > windowLen) n = windowLen;
-    memcpy(view, lastBaseTitle, n);
-    for (size_t i = n; i < windowLen; i++) view[i] = ' ';
-    view[windowLen] = '\0';
-  }
+  if (!titleTicker.step(onPcd ? pcTitleBuf : rpiTitleBuf, windowLen, forceRedraw, view, sizeof(view))) return;
 
   // #region agent log: H5 ticker redraw spikes
   uint32_t t0 = micros();
@@ -3793,58 +3799,6 @@ void updatePcNowPlayingUi(bool forceRedraw) {
   }
 }
 
-// Generic one-line text ticker: shows `text` in a window of `windowLen` chars; scrolls one
-// char every TICKER_STEP_MS when it is longer. Returns true when `view` must be (re)drawn.
-#define TICKER_STEP_MS 300UL
-struct TextTicker {
-  char base[96] = "";
-  char scroll[110] = "";
-  size_t period = 0;
-  size_t idx = 0;
-  unsigned long lastMs = 0;
-  // Member (not a free function) so the Arduino prototype generator can't hoist it above the struct.
-  bool step(const char *text, size_t windowLen, bool force, char *view, size_t viewCap);
-};
-
-bool TextTicker::step(const char *text, size_t windowLen, bool force, char *view, size_t viewCap) {
-  TextTicker &t = *this;
-  if (windowLen + 1 > viewCap) windowLen = viewCap - 1;
-  // Trimmed copy of the input ("-" when empty).
-  char cur[sizeof(t.base)];
-  const char *s = text ? text : "";
-  while (*s == ' ' || *s == '\t') s++;
-  strncpy(cur, s, sizeof(cur) - 1);
-  cur[sizeof(cur) - 1] = '\0';
-  size_t n = strlen(cur);
-  while (n > 0 && (cur[n - 1] == ' ' || cur[n - 1] == '\t')) cur[--n] = '\0';
-  if (n == 0) strcpy(cur, "-");
-
-  const bool changed = force || strcmp(cur, t.base) != 0;
-  if (changed) {
-    strcpy(t.base, cur);
-    snprintf(t.scroll, sizeof(t.scroll), "%s   ", t.base);  // gap between repeats
-    t.period = strlen(t.scroll);
-    t.idx = 0;
-    t.lastMs = millis();
-  }
-  const bool isLong = strlen(t.base) > windowLen;
-  if (!isLong) {
-    if (!changed) return false;
-    memset(view, ' ', windowLen);
-    memcpy(view, t.base, strlen(t.base));
-    view[windowLen] = '\0';
-    return true;
-  }
-  const unsigned long now = millis();
-  if (!changed && now - t.lastMs < TICKER_STEP_MS) return false;
-  if (!changed) {
-    t.lastMs = now;
-    t.idx = (t.idx + 1) % t.period;
-  }
-  for (size_t i = 0; i < windowLen; i++) view[i] = t.scroll[(t.idx + i) % t.period];
-  view[windowLen] = '\0';
-  return true;
-}
 
 // PCD artist line: never wider than VU_TEXT_W (keeps clear of the VU column); scrolls if long.
 static TextTicker pcArtistTicker;
